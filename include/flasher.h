@@ -2,17 +2,13 @@
 #define FLASHER_H
 
 #include "fls.h"
-#include "protocol.h"
 #include "transport.h"
-#include "ram_dumper_embedded.h"
-#include "open_flasher_embedded.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 typedef struct {
-    const char *psi_path;     /* Optional custom PSI (default: built-in Open Rust PSI) */
     const char *slb_path;     /* Second Level Bootloader (_slb.fls / Block 2..9) */
     const char *bsy_path;     /* Baseband system code (_BSY.fls) */
     const char *cds_path;     /* Customer Data System (_CDS.fls) */
@@ -20,20 +16,17 @@ typedef struct {
     const char *fls_path;     /* Unified firmware container (.fls) */
     const char *code_path;    /* Raw CODE partition binary (.bin) */
     const char *csc_path;     /* Raw CSC partition binary (.bin) */
-    uint32_t baudrate;        /* Baudrate for UART / unused for USB */
     bool erase_all;           /* Erase whole non-protected flash before writing */
     bool force_dangerous_erase; /* Allow erasing/writing protected calibration & metadata blocks (978..1023) */
     bool skip_csc;            /* Skip CSC / DFFS flashing */
     bool format_ifs;          /* Format IFS (XSR2+FAT16) from scratch before applying DFFS */
     bool experimental_dffs;   /* Enable WIP IDF@ / DFFS flashing into IFS */
-    bool skip_psi_sha256;     /* Skip SHA-256 integrity verification of PSI binary */
     bool no_auto;             /* Disable automatic detection of companion firmware files */
     bool force_auto;          /* Force automatic detection even when explicit targets are specified */
     bool is_usb;              /* Direct USB connection (EP 0x02 OUT / EP 0x83 IN) */
     bool verbose;             /* Verbose logging (hex dumps, packet traces) */
-    bool flash_psi;           /* Explicitly flash PSI (Block 0 / BSR) into OneNAND */
     bool no_flash_psi;        /* Force skip flashing PSI into Block 0 */
-    const char *flash_psi_path; /* Path to PSI file to flash to Block 0 (defaults to psi_path) */
+    const char *flash_psi_path; /* Optional PSI image to flash to Block 0 (default: built-in open_psi_packed.bin) */
     const char *ram_exec_bin; /* Binary to load into RAM */
     uint32_t ram_exec_addr;   /* RAM execution target address (e.g. 0x60000000) */
 } flasher_config_t;
@@ -41,12 +34,9 @@ typedef struct {
 typedef struct {
     transport_t *transport;
     flasher_config_t config;
-    uint8_t channel;
     uint8_t chip_id;
     uint32_t target_platform;
-    uint16_t openifwd_seq;
     uint32_t ofls_proto_version;
-    openifwd_hw_info_t hw_info;
 } flasher_session_t;
 
 /* Samsung GT-S5222 OneNAND Partition Map (XSR Layout) */
@@ -101,8 +91,8 @@ typedef struct {
 #define ONENAND_TOTAL_BLOCKS         1024U
 #define ONENAND_OTP_PAGES            64U
 
-/* Magic Tokens for RAM Dumper */
-#define MAGIC_CMD_DUMP_BOOTROM       0x42524F4D /* "BROM" */
+/* Magic Tokens for the RDMP dump server (on the wire little-endian bytes) */
+#define MAGIC_CMD_DUMP_BOOTROM       0x42524F4D /* wire bytes "MORB" = reversed "BROM" */
 #define MAGIC_CMD_OTP_READ           0x5250544F /* "OTPR" */
 
 static inline bool is_flash_range_safe(uint32_t addr, uint32_t length) {
@@ -140,19 +130,9 @@ typedef struct {
 
 int bootrom_uart_parse_telemetry(const uint8_t *frame, size_t len, bootrom_uart_telemetry_t *out_telem);
 
-/* Boot ROM Synchronization & PSI Upload */
+/* Boot ROM Synchronization & Open PSI upload */
 int flasher_sync(flasher_session_t *s, int timeout_sec);
-int bootrom_uart_sync(flasher_session_t *s, int timeout_sec);
-int flasher_upload_psi(flasher_session_t *s, const fls_file_t *psi_fls);
 
-/* OpenIFWD Binary Protocol API */
-int flasher_open_ping(flasher_session_t *s);
-int flasher_open_get_hw_info(flasher_session_t *s, openifwd_hw_info_t *out_info);
-int flasher_open_write_page(flasher_session_t *s, uint32_t block, uint16_t page, const uint8_t *data, const uint8_t *spare);
-int flasher_open_read_page(flasher_session_t *s, uint32_t block, uint16_t page, uint8_t *out_data, uint8_t *out_spare);
-int flasher_open_mem_write(flasher_session_t *s, uint32_t addr, const uint8_t *data, size_t len);
-int flasher_open_exec_ram(flasher_session_t *s, uint32_t entry_addr);
-int flasher_open_reboot(flasher_session_t *s);
 
 /* One entry of a multi-address scan: read len bytes from addr. */
 typedef struct {
@@ -161,7 +141,6 @@ typedef struct {
 } flasher_scan_entry_t;
 
 /* High-Level User Operations */
-int flasher_start_ram_dumper(flasher_session_t *s);
 int flasher_dump_memory(flasher_session_t *s, uint32_t addr, uint32_t len, const char *out_path, uint32_t chunk_size);
 int flasher_scan_memory(flasher_session_t *s, const flasher_scan_entry_t *entries, size_t count, const char *out_dir);
 int flasher_scan_pages(flasher_session_t *s, uint32_t start, uint32_t end, uint32_t page_size, const char *csv_path);
@@ -171,7 +150,6 @@ int flasher_dump_bootrom(flasher_session_t *s, const char *out_path);
 int flasher_dump_nvram(flasher_session_t *s, const char *out_path);
 int flasher_boot_ram(flasher_session_t *s, uint32_t ram_addr, const uint8_t *data, size_t size);
 int flasher_flash(flasher_session_t *s);
-int flasher_verify_psi_sha256(const uint8_t *psi_data, size_t psi_len);
 int flasher_flash_binary_to_partition(flasher_session_t *s, const char *bin_path, uint32_t start_block, uint32_t max_blocks, const char *label);
 int flasher_flash_psi(flasher_session_t *s, const char *psi_path);
 int flasher_flash_psi_buf(flasher_session_t *s, const uint8_t *payload, size_t payload_len, const char *label);
@@ -219,7 +197,7 @@ typedef struct __attribute__((packed)) {
     uint32_t crc32;
 } ofls_resp_t;
 
-int flasher_start_open_flasher(flasher_session_t *s);
+int flasher_ensure_open_psi(flasher_session_t *s);
 int flasher_ofls_ping(flasher_session_t *s);
 int flasher_ofls_id(flasher_session_t *s, uint16_t *out_mfr, uint16_t *out_dev);
 int flasher_ofls_erase(flasher_session_t *s, uint32_t block, uint32_t count);

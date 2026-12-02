@@ -11,7 +11,6 @@
 #include <dirent.h>
 
 #include "fls.h"
-#include "protocol.h"
 #include "transport.h"
 #include "flasher.h"
 
@@ -67,17 +66,12 @@ static void apply_app_css(void) {
 typedef struct {
     GtkWidget *window;
     GtkWidget *combo_port;
-    GtkWidget *combo_baud;
 
-    GtkWidget *check_builtin_psi;
-    GtkWidget *entry_psi;
-    GtkWidget *btn_browse_psi;
     GtkWidget *entry_bsy;
     GtkWidget *entry_cds;
     GtkWidget *entry_dffs;
 
     GtkWidget *check_erase;
-    GtkWidget *check_skip_psi;
     GtkWidget *check_ram_only;
     GtkWidget *entry_ram_addr;
 
@@ -207,21 +201,12 @@ static void *worker_flash_thread(void *arg) {
     gui_log_async("[*] Starting flashing session on port: %s\n", port ? port : "unknown");
     gui_set_progress_async(0.05, "Connecting...");
 
-    cfg->is_usb = (port && (strstr(port, "usb") != NULL || strstr(port, "USB") != NULL));
+    cfg->is_usb = true;
 
-    transport_t *trans = NULL;
-    if (cfg->is_usb) {
-        trans = transport_create_usb();
-        if (!trans || transport_open(trans, NULL, cfg->baudrate) != 0) {
-            gui_log_async("[-] Failed to open direct USB interface\n");
-            goto finish;
-        }
-    } else {
-        trans = transport_create_tty();
-        if (!trans || transport_open(trans, port, 115200) != 0) {
-            gui_log_async("[-] Failed to open port %s\n", port ? port : "");
-            goto finish;
-        }
+    transport_t *trans = transport_create_usb();
+    if (!trans || transport_open(trans, NULL, 0) != 0) {
+        gui_log_async("[-] Failed to open direct USB interface\n");
+        goto finish;
     }
 
     flasher_session_t *s = flasher_create(trans, cfg);
@@ -310,7 +295,6 @@ static void *worker_flash_thread(void *arg) {
 finish:
     if (trans) transport_destroy(trans);
     g_free(port);
-    if (cfg->psi_path) free((void *)cfg->psi_path);
     if (cfg->bsy_path) free((void *)cfg->bsy_path);
     if (cfg->cds_path) free((void *)cfg->cds_path);
     if (cfg->dffs_path) free((void *)cfg->dffs_path);
@@ -323,10 +307,6 @@ finish:
 /* Worker Thread: NVRAM Backup (Blocks 978..985 = 1 MB) */
 typedef struct {
     char *port;
-    uint32_t baudrate;
-    bool is_usb;
-    bool skip_psi_sha256;
-    char *psi_path;
     char *out_path;
 } nvram_worker_args_t;
 
@@ -338,26 +318,14 @@ static void *worker_nvram_thread(void *arg) {
     gui_log_async("[*] Destination file: %s\n", args->out_path);
     gui_set_progress_async(0.05, "Connecting...");
 
-    transport_t *trans = NULL;
-    if (args->is_usb) {
-        trans = transport_create_usb();
-        if (!trans || transport_open(trans, NULL, args->baudrate) != 0) {
-            gui_log_async("[-] Failed to open direct USB interface\n");
-            goto finish;
-        }
-    } else {
-        trans = transport_create_tty();
-        if (!trans || transport_open(trans, args->port, 115200) != 0) {
-            gui_log_async("[-] Failed to open port %s\n", args->port ? args->port : "");
-            goto finish;
-        }
+    transport_t *trans = transport_create_usb();
+    if (!trans || transport_open(trans, NULL, 0) != 0) {
+        gui_log_async("[-] Failed to open direct USB interface\n");
+        goto finish;
     }
 
     flasher_config_t cfg = {0};
-    cfg.is_usb = args->is_usb;
-    cfg.baudrate = args->baudrate;
-    cfg.psi_path = args->psi_path;
-    cfg.skip_psi_sha256 = args->skip_psi_sha256;
+    cfg.is_usb = true;
 
     flasher_session_t *s = flasher_create(trans, &cfg);
     if (!s) {
@@ -380,7 +348,6 @@ static void *worker_nvram_thread(void *arg) {
 finish:
     if (trans) transport_destroy(trans);
     if (args->port) free(args->port);
-    if (args->psi_path) free(args->psi_path);
     if (args->out_path) free(args->out_path);
     free(args);
 
@@ -391,10 +358,6 @@ finish:
 /* Worker Thread: RAM Boot (Load directly to SDRAM and execute) */
 typedef struct {
     char *port;
-    uint32_t baudrate;
-    bool is_usb;
-    bool skip_psi_sha256;
-    char *psi_path;
     char *payload_path;
     uint32_t target_addr;
 } ramboot_worker_args_t;
@@ -453,25 +416,14 @@ static void *worker_ramboot_thread(void *arg) {
         goto finish;
     }
 
-    if (args->is_usb) {
-        trans = transport_create_usb();
-        if (!trans || transport_open(trans, NULL, args->baudrate) != 0) {
-            gui_log_async("[-] Failed to open direct USB interface\n");
-            goto finish;
-        }
-    } else {
-        trans = transport_create_tty();
-        if (!trans || transport_open(trans, args->port, 115200) != 0) {
-            gui_log_async("[-] Failed to open port %s\n", args->port ? args->port : "");
-            goto finish;
-        }
+    trans = transport_create_usb();
+    if (!trans || transport_open(trans, NULL, 0) != 0) {
+        gui_log_async("[-] Failed to open direct USB interface\n");
+        goto finish;
     }
 
     flasher_config_t cfg = {0};
-    cfg.is_usb = args->is_usb;
-    cfg.baudrate = args->baudrate;
-    cfg.psi_path = args->psi_path;
-    cfg.skip_psi_sha256 = args->skip_psi_sha256;
+    cfg.is_usb = true;
 
     flasher_session_t *s = flasher_create(trans, &cfg);
     if (!s) {
@@ -495,7 +447,6 @@ finish:
     if (payload_buf) free(payload_buf);
     if (trans) transport_destroy(trans);
     if (args->port) free(args->port);
-    if (args->psi_path) free(args->psi_path);
     if (args->payload_path) free(args->payload_path);
     free(args);
 
@@ -509,11 +460,6 @@ static void on_btn_start_clicked(GtkButton *btn, gpointer user_data) {
     if (g_app.is_running) return;
 
     flasher_config_t *cfg = (flasher_config_t *)calloc(1, sizeof(flasher_config_t));
-    gboolean builtin_psi = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g_app.check_builtin_psi));
-    const char *psi_txt = gtk_entry_get_text(GTK_ENTRY(g_app.entry_psi));
-    if (!builtin_psi && psi_txt && strlen(psi_txt) > 0) {
-        cfg->psi_path = strdup(psi_txt);
-    }
     const char *bsy_txt = gtk_entry_get_text(GTK_ENTRY(g_app.entry_bsy));
     if (bsy_txt && strlen(bsy_txt) > 0) cfg->bsy_path = strdup(bsy_txt);
     const char *cds_txt = gtk_entry_get_text(GTK_ENTRY(g_app.entry_cds));
@@ -521,14 +467,9 @@ static void on_btn_start_clicked(GtkButton *btn, gpointer user_data) {
     const char *dffs_txt = gtk_entry_get_text(GTK_ENTRY(g_app.entry_dffs));
     if (dffs_txt && strlen(dffs_txt) > 0) cfg->dffs_path = strdup(dffs_txt);
     cfg->erase_all = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g_app.check_erase));
-    cfg->skip_psi_sha256 = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g_app.check_skip_psi));
 
     const char *addr_txt = gtk_entry_get_text(GTK_ENTRY(g_app.entry_ram_addr));
     cfg->ram_exec_addr = (addr_txt && strlen(addr_txt) > 0) ? (uint32_t)strtoul(addr_txt, NULL, 0) : 0x60000000;
-
-    gchar *baud_str = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(g_app.combo_baud));
-    cfg->baudrate = baud_str ? (uint32_t)atoi(baud_str) : 921600;
-    g_free(baud_str);
 
     g_app.is_running = true;
     gtk_widget_set_sensitive(g_app.btn_start, FALSE);
@@ -562,22 +503,12 @@ static void on_btn_backup_nvram_clicked(GtkButton *btn, gpointer user_data) {
     if (!save_path) return;
 
     gchar *port = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(g_app.combo_port));
-    gchar *baud_str = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(g_app.combo_baud));
 
     nvram_worker_args_t *args = (nvram_worker_args_t *)calloc(1, sizeof(nvram_worker_args_t));
     args->port = port ? strdup(port) : strdup("usb");
-    args->baudrate = baud_str ? (uint32_t)atoi(baud_str) : 921600;
-    args->is_usb = (strstr(args->port, "usb") != NULL || strstr(args->port, "USB") != NULL);
-    args->skip_psi_sha256 = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g_app.check_skip_psi));
-    gboolean builtin_psi = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g_app.check_builtin_psi));
-    const char *psi_txt = gtk_entry_get_text(GTK_ENTRY(g_app.entry_psi));
-    if (!builtin_psi && psi_txt && strlen(psi_txt) > 0) {
-        args->psi_path = strdup(psi_txt);
-    }
     args->out_path = save_path;
 
     g_free(port);
-    g_free(baud_str);
 
     g_app.is_running = true;
     gtk_widget_set_sensitive(g_app.btn_start, FALSE);
@@ -606,23 +537,13 @@ static void on_btn_ramboot_clicked(GtkButton *btn, gpointer user_data) {
     }
 
     gchar *port = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(g_app.combo_port));
-    gchar *baud_str = gtk_combo_box_text_get_active_text(GTK_COMBO_BOX_TEXT(g_app.combo_baud));
 
     ramboot_worker_args_t *args = (ramboot_worker_args_t *)calloc(1, sizeof(ramboot_worker_args_t));
     args->port = port ? strdup(port) : strdup("usb");
-    args->baudrate = baud_str ? (uint32_t)atoi(baud_str) : 921600;
-    args->is_usb = (strstr(args->port, "usb") != NULL || strstr(args->port, "USB") != NULL);
-    args->skip_psi_sha256 = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g_app.check_skip_psi));
-    gboolean builtin_psi = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g_app.check_builtin_psi));
-    const char *psi_txt = gtk_entry_get_text(GTK_ENTRY(g_app.entry_psi));
-    if (!builtin_psi && psi_txt && strlen(psi_txt) > 0) {
-        args->psi_path = strdup(psi_txt);
-    }
     args->payload_path = strdup(payload_path);
     args->target_addr = target_addr;
 
     g_free(port);
-    g_free(baud_str);
 
     g_app.is_running = true;
     gtk_widget_set_sensitive(g_app.btn_start, FALSE);
@@ -699,18 +620,6 @@ static void add_grid_file_row(GtkGrid *grid, int row, const char *label_text, co
     if (out_btn) *out_btn = btn;
 }
 
-static void on_check_builtin_psi_toggled(GtkToggleButton *tb, gpointer user_data) {
-    (void)user_data;
-    gboolean builtin = gtk_toggle_button_get_active(tb);
-    gtk_widget_set_sensitive(g_app.entry_psi, !builtin);
-    gtk_widget_set_sensitive(g_app.btn_browse_psi, !builtin);
-    if (builtin) {
-        gtk_entry_set_placeholder_text(GTK_ENTRY(g_app.entry_psi), "(Using embedded Open Rust PSI)");
-        gtk_entry_set_text(GTK_ENTRY(g_app.entry_psi), "");
-    } else {
-        gtk_entry_set_placeholder_text(GTK_ENTRY(g_app.entry_psi), "Select custom PSI (*_psi.fls or *.bin)...");
-    }
-}
 
 static void ensure_root_privileges(int argc, char **argv) {
     if (geteuid() == 0) {
@@ -846,20 +755,9 @@ int main(int argc, char **argv) {
     GtkWidget *btn_scan = gtk_button_new_with_label("Refresh Ports");
     g_signal_connect(btn_scan, "clicked", G_CALLBACK(on_btn_scan_clicked), NULL);
 
-    GtkWidget *lbl_baud = gtk_label_new("Baudrate:");
-    gtk_widget_set_halign(lbl_baud, GTK_ALIGN_START);
-    g_app.combo_baud = gtk_combo_box_text_new();
-    gtk_combo_box_set_wrap_width(GTK_COMBO_BOX(g_app.combo_baud), 1);
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(g_app.combo_baud), "921600");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(g_app.combo_baud), "460800");
-    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(g_app.combo_baud), "115200");
-    gtk_combo_box_set_active(GTK_COMBO_BOX(g_app.combo_baud), 0);
-
     gtk_grid_attach(GTK_GRID(grid_conn), lbl_port, 0, 0, 1, 1);
     gtk_grid_attach(GTK_GRID(grid_conn), g_app.combo_port, 1, 0, 1, 1);
     gtk_grid_attach(GTK_GRID(grid_conn), btn_scan, 2, 0, 1, 1);
-    gtk_grid_attach(GTK_GRID(grid_conn), lbl_baud, 3, 0, 1, 1);
-    gtk_grid_attach(GTK_GRID(grid_conn), g_app.combo_baud, 4, 0, 1, 1);
 
     gtk_box_pack_start(GTK_BOX(main_box), frame_conn, FALSE, FALSE, 0);
 
@@ -873,20 +771,10 @@ int main(int argc, char **argv) {
 
     GtkWindow *win = GTK_WINDOW(g_app.window);
 
-    /* Checkbox for built-in Open Rust PSI */
-    g_app.check_builtin_psi = gtk_check_button_new_with_label("Use Built-in Open Rust PSI (Default, replaces stock PSI/EBL)");
-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g_app.check_builtin_psi), TRUE);
-    g_signal_connect(g_app.check_builtin_psi, "toggled", G_CALLBACK(on_check_builtin_psi_toggled), NULL);
-    gtk_grid_attach(GTK_GRID(grid_files), g_app.check_builtin_psi, 0, 0, 3, 1);
-
-    add_grid_file_row(GTK_GRID(grid_files), 1, "1. Custom PSI (*.bin/fls):", "(Using embedded Open Rust PSI)",
-                      &g_app.entry_psi, &g_app.btn_browse_psi, win);
-    gtk_widget_set_sensitive(g_app.entry_psi, FALSE);
-    gtk_widget_set_sensitive(g_app.btn_browse_psi, FALSE);
-
-    add_grid_file_row(GTK_GRID(grid_files), 2, "2. BSY / Payload (*_BSY.fls or *.bin):", "Select baseband code or RAM binary...", &g_app.entry_bsy, NULL, win);
-    add_grid_file_row(GTK_GRID(grid_files), 3, "3. CDS (*_CDS.fls):", "Select *_CDS.fls file...", &g_app.entry_cds, NULL, win);
-    add_grid_file_row(GTK_GRID(grid_files), 4, "4. CSC (*.dffs):",    "Select *.dffs or CSC file...", &g_app.entry_dffs, NULL, win);
+    /* Stage-1 is always the built-in open_psi_ram; no PSI picker is needed. */
+    add_grid_file_row(GTK_GRID(grid_files), 1, "1. BSY / Payload (*_BSY.fls or *.bin):", "Select baseband code or RAM binary...", &g_app.entry_bsy, NULL, win);
+    add_grid_file_row(GTK_GRID(grid_files), 2, "2. CDS (*_CDS.fls):", "Select *_CDS.fls file...", &g_app.entry_cds, NULL, win);
+    add_grid_file_row(GTK_GRID(grid_files), 3, "3. CSC (*.dffs):",    "Select *.dffs or CSC file...", &g_app.entry_dffs, NULL, win);
 
     gtk_box_pack_start(GTK_BOX(main_box), frame_files, FALSE, FALSE, 0);
 
@@ -913,9 +801,6 @@ int main(int argc, char **argv) {
     gtk_grid_attach(GTK_GRID(grid_opts), g_app.check_ram_only, 1, 0, 1, 1);
     gtk_grid_attach(GTK_GRID(grid_opts), lbl_ram_addr, 2, 0, 1, 1);
     gtk_grid_attach(GTK_GRID(grid_opts), g_app.entry_ram_addr, 3, 0, 1, 1);
-
-    g_app.check_skip_psi = gtk_check_button_new_with_label("Skip PSI SHA-256 integrity verification");
-    gtk_grid_attach(GTK_GRID(grid_opts), g_app.check_skip_psi, 0, 1, 2, 1);
 
     gtk_box_pack_start(GTK_BOX(main_box), frame_opts, FALSE, FALSE, 0);
 
@@ -962,7 +847,7 @@ int main(int argc, char **argv) {
     if (geteuid() == 0) {
         log_to_gui("[+] Superuser privileges active (root / UID 0).\n");
     }
-    log_to_gui("[*] Default: Built-in Open Rust PSI enabled (NVRAM write protected, RAM boot supported).\n");
+    log_to_gui("[*] Default: Built-in Open PSI RAM agent enabled (NVRAM write protected, RAM boot supported).\n");
     log_to_gui("[*] Select your firmware or binary payload files to proceed.\n");
 
     gtk_widget_show_all(g_app.window);

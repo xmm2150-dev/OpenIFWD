@@ -1,53 +1,41 @@
 #include "fls.h"
 #include "dffs.h"
-#include "protocol.h"
 #include "flasher.h"
+#include "open_psi_embedded.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <assert.h>
 #include <string.h>
 #include <errno.h>
+#include <unistd.h>
 
-static void test_protocol_packets(void) {
-    printf("[TEST] Testing OpenIFWD wire protocol packet creation and parsing...\n");
-
-    /* 1. Test OpenIFWD CRC-16-CCITT */
-    const uint8_t test_msg[] = "OPENIFWD_TEST";
-    uint16_t crc1 = openifwd_calc_crc16(test_msg, sizeof(test_msg) - 1);
-    assert(crc1 != 0);
-
-    /* 2. Test OpenIFWD packet building and header parsing */
-    uint8_t pkt_buf[256];
-    uint8_t dummy_payload[] = { 0x01, 0x02, 0x03, 0x04 };
-    size_t built_len = openifwd_build_packet(OPENIFWD_CMD_PING, 42, dummy_payload, sizeof(dummy_payload),
-                                            pkt_buf, sizeof(pkt_buf));
-    assert(built_len == sizeof(openifwd_pkt_hdr_t) + sizeof(dummy_payload) + 2);
-
-    openifwd_pkt_hdr_t parsed_hdr;
-    int parse_res = openifwd_parse_header(pkt_buf, built_len, &parsed_hdr);
-    assert(parse_res == 0);
-    assert(parsed_hdr.magic == OPENIFWD_MAGIC_32);
-    assert(parsed_hdr.version == OPENIFWD_VERSION);
-    assert(parsed_hdr.cmd == OPENIFWD_CMD_PING);
-    assert(parsed_hdr.seq == 42);
-    assert(parsed_hdr.length == sizeof(dummy_payload));
-
-    /* Verify CRC-16 trailer */
-    uint16_t wire_crc = *(const uint16_t *)(pkt_buf + sizeof(openifwd_pkt_hdr_t) + sizeof(dummy_payload));
-    uint16_t calc_crc = openifwd_calc_crc16(dummy_payload, sizeof(dummy_payload));
-    assert(wire_crc == calc_crc);
-
-    printf("[+] OpenIFWD packet builder, XOR-8 header checksum, and CRC-16 validated!\n");
-    printf("[TEST] OpenIFWD protocol test PASSED!\n");
+/* Test data is not vendored: point OPENIFWD_TEST_ROOT at the repository root
+ * (default: "..", i.e. running via `make -C openIFWD test`). */
+static const char *test_root(void) {
+    const char *r = getenv("OPENIFWD_TEST_ROOT");
+    return (r && r[0]) ? r : "..";
 }
+
+static char g_pbuf[16][1024];
+static int g_pidx = 0;
+static const char *tpath(const char *rel) {
+    char *b = g_pbuf[g_pidx++ % 16];
+    snprintf(b, sizeof(g_pbuf[0]), "%s/%s", test_root(), rel);
+    return b;
+}
+
 
 static void test_fls_parsing(const char *fls_path) {
     printf("[TEST] Testing FLS parser on: %s\n", fls_path);
 
     fls_file_t *fls = fls_open(fls_path);
     if (!fls) {
-        printf("[SKIP] Sample FLS %s not found\n", fls_path);
+        printf("[SKIP] Sample FLS %s not found (set OPENIFWD_TEST_ROOT)\n", fls_path);
+        if (getenv("OPENIFWD_TEST_REQUIRE")) {
+            fprintf(stderr, "[FAIL] OPENIFWD_TEST_REQUIRE is set but %s is missing\n", fls_path);
+            assert(0 && "required test image missing");
+        }
         return;
     }
 
@@ -77,7 +65,7 @@ static void test_fls_parsing(const char *fls_path) {
 static void test_firmware_structure(void) {
     printf("[TEST] Testing Samsung GT-S5222 firmware structure...\n");
 
-    const char *psi_path = "/home/iquxae/Projects/gt-s5222_dev/S5222XXMJ1_OXEMJ1/S5222XXMJ1_psi.fls";
+    const char *psi_path = tpath("S5222XXMJ1_OXEMJ1/S5222XXMJ1_psi.fls");
     fls_file_t *psi = fls_open(psi_path);
     if (psi) {
         /* PSI Partition Table: Tag 11 must be present and exactly 1628 bytes */
@@ -122,7 +110,7 @@ static void test_flash_sections(void) {
     printf("[TEST] Testing stock firmware components (Tag 15 partitions & Tag 12 chunks)...\n");
 
     /* 1. Test BSY */
-    fls_file_t *bsy = fls_open("/home/iquxae/Projects/gt-s5222_dev/S5222XXMJ1_OXEMJ1/S5222XXMJ1_BSY.fls");
+    fls_file_t *bsy = fls_open(tpath("S5222XXMJ1_OXEMJ1/S5222XXMJ1_BSY.fls"));
     if (bsy) {
         fls_sec_cfg_entry_t entries[8];
         size_t count = 0;
@@ -140,7 +128,7 @@ static void test_flash_sections(void) {
     }
 
     /* 2. Test CDS */
-    fls_file_t *cds = fls_open("/home/iquxae/Projects/gt-s5222_dev/S5222XXMJ1_OXEMJ1/S5222XXMJ1_CDS.fls");
+    fls_file_t *cds = fls_open(tpath("S5222XXMJ1_OXEMJ1/S5222XXMJ1_CDS.fls"));
     if (cds) {
         fls_sec_cfg_entry_t entries[8];
         size_t count = 0;
@@ -153,7 +141,7 @@ static void test_flash_sections(void) {
     }
 
     /* 3. Test CSC / DFFS */
-    fls_file_t *csc = fls_open("/home/iquxae/Projects/gt-s5222_dev/S5222XXMJ1_OXEMJ1/S5222OXEMJ1_CSC.dffs");
+    fls_file_t *csc = fls_open(tpath("S5222XXMJ1_OXEMJ1/S5222OXEMJ1_CSC.dffs"));
     if (csc) {
         fls_sec_cfg_entry_t entries[8];
         size_t count = 0;
@@ -172,7 +160,7 @@ static void test_fls_payload_extraction(void) {
     printf("[TEST] Testing pure payload extraction (stripping 28-byte FLS subheader)...\n");
 
     /* 1. Test Second Level Bootloader (SLB - Block 2) */
-    fls_file_t *slb = fls_open("/home/iquxae/Projects/gt-s5222_dev/S5222XXMJ1_OXEMJ1/S5222XXMJ1_slb.fls");
+    fls_file_t *slb = fls_open(tpath("S5222XXMJ1_OXEMJ1/S5222XXMJ1_slb.fls"));
     if (slb) {
         const fls_chunk_info_t *c = fls_find_chunk(slb, FLS_TAG_IMAGE_DATA);
         assert(c != NULL);
@@ -201,7 +189,7 @@ static void test_fls_payload_extraction(void) {
     }
 
     /* 2. Test Baseband System (BSY - Block 10) */
-    fls_file_t *bsy = fls_open("/home/iquxae/Projects/gt-s5222_dev/S5222XXMJ1_OXEMJ1/S5222XXMJ1_BSY.fls");
+    fls_file_t *bsy = fls_open(tpath("S5222XXMJ1_OXEMJ1/S5222XXMJ1_BSY.fls"));
     if (bsy) {
         const fls_chunk_info_t *chunks[4];
         size_t n = fls_find_all_chunks(bsy, FLS_TAG_IMAGE_DATA, chunks, 4);
@@ -230,7 +218,7 @@ static void test_fls_payload_extraction(void) {
     }
 
     /* 3. Test CDS & CSC/DFFS */
-    fls_file_t *cds = fls_open("/home/iquxae/Projects/gt-s5222_dev/S5222XXMJ1_OXEMJ1/S5222XXMJ1_CDS.fls");
+    fls_file_t *cds = fls_open(tpath("S5222XXMJ1_OXEMJ1/S5222XXMJ1_CDS.fls"));
     if (cds) {
         const fls_chunk_info_t *c = fls_find_chunk(cds, FLS_TAG_IMAGE_DATA);
         assert(c != NULL);
@@ -242,7 +230,7 @@ static void test_fls_payload_extraction(void) {
         fls_close(cds);
     }
 
-    fls_file_t *csc = fls_open("/home/iquxae/Projects/gt-s5222_dev/S5222XXMJ1_OXEMJ1/S5222OXEMJ1_CSC.dffs");
+    fls_file_t *csc = fls_open(tpath("S5222XXMJ1_OXEMJ1/S5222OXEMJ1_CSC.dffs"));
     if (csc) {
         const fls_chunk_info_t *c = fls_find_chunk(csc, FLS_TAG_IMAGE_DATA);
         assert(c != NULL);
@@ -260,7 +248,7 @@ static void test_fls_payload_extraction(void) {
 static void test_cds_csc_layout(void) {
     printf("[TEST] Testing CDS/CSC partition layout against the working dump...\n");
 
-    fls_file_t *cds = fls_open("/home/iquxae/Projects/gt-s5222_dev/S5222XXMJ1_OXEMJ1/S5222XXMJ1_CDS.fls");
+    fls_file_t *cds = fls_open(tpath("S5222XXMJ1_OXEMJ1/S5222XXMJ1_CDS.fls"));
     assert(cds != NULL);
     const fls_chunk_info_t *c = fls_find_chunk(cds, FLS_TAG_IMAGE_DATA);
     assert(c != NULL);
@@ -269,7 +257,7 @@ static void test_cds_csc_layout(void) {
     assert(p != NULL && n == 346452);
     assert(memcmp(p + 12, "CJKT", 4) == 0);
 
-    const char *part_path = "/home/iquxae/Projects/gt-s5222_dev/reverse_samsungstar3/dumps/partitions/part_4_type0x15_332_8.bin";
+    const char *part_path = tpath("reverse_samsungstar3/dumps/partitions/part_4_type0x15_332_8.bin");
     FILE *f = fopen(part_path, "rb");
     assert(f != NULL);
     size_t part_len = ONENAND_PART_CSC_BLOCKS * ONENAND_BLOCK_SIZE;
@@ -288,7 +276,7 @@ static void test_cds_csc_layout(void) {
 
     /* The .dffs customization file is a file-level IDF@ container, not a raw
      * IFS image; raw-writing it would corrupt the IFS filesystem. */
-    fls_file_t *dffs = fls_open("/home/iquxae/Projects/gt-s5222_dev/S5222XXMJ1_OXEMJ1/S5222OXEMJ1_CSC.dffs");
+    fls_file_t *dffs = fls_open(tpath("S5222XXMJ1_OXEMJ1/S5222OXEMJ1_CSC.dffs"));
     assert(dffs != NULL);
     c = fls_find_chunk(dffs, FLS_TAG_IMAGE_DATA);
     assert(c != NULL);
@@ -304,7 +292,7 @@ static void test_cds_csc_layout(void) {
 static void test_bsy_code_layout(void) {
     printf("[TEST] Testing BSY/CODE partition layout against the working dump...\n");
 
-    fls_file_t *bsy = fls_open("/home/iquxae/Projects/gt-s5222_dev/S5222XXMJ1_OXEMJ1/S5222XXMJ1_BSY.fls");
+    fls_file_t *bsy = fls_open(tpath("S5222XXMJ1_OXEMJ1/S5222XXMJ1_BSY.fls"));
     assert(bsy != NULL);
     const fls_chunk_info_t *chunks[8];
     size_t nch = fls_find_all_chunks(bsy, FLS_TAG_IMAGE_DATA, chunks, 8);
@@ -316,7 +304,7 @@ static void test_bsy_code_layout(void) {
     assert(p0 != NULL && p1 != NULL);
     assert(n0 == 6525748 && n1 == 30082376);
 
-    const char *part_path = "/home/iquxae/Projects/gt-s5222_dev/reverse_samsungstar3/dumps/partitions/part_3_type0x01_10_322.bin";
+    const char *part_path = tpath("reverse_samsungstar3/dumps/partitions/part_3_type0x01_10_322.bin");
     FILE *f = fopen(part_path, "rb");
     assert(f != NULL);
     size_t part_len = ONENAND_PART_CODE_BLOCKS * ONENAND_BLOCK_SIZE;
@@ -387,45 +375,45 @@ static void test_flasher_hexdump(void) {
     printf("[TEST] flasher_hexdump PASSED!\n");
 }
 
-static void test_psi_sha256_verification(void) {
-    printf("[TEST] Testing PSI SHA-256 verification and skip flag...\n");
+static uint32_t le32_at(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
 
-    /* 1. NULL / empty handling */
-    assert(flasher_verify_psi_sha256(NULL, 0) == -1);
-    assert(flasher_verify_psi_sha256(NULL, 100) == -1);
+static void test_builtin_psi_blobs(void) {
+    printf("[TEST] Testing built-in Open PSI blobs (sizes, XOR-8, BSR header)...\n");
 
-    /* 2. Untrusted dummy binary (must return 1 = untrusted) */
-    uint8_t dummy[512] = {0};
-    assert(flasher_verify_psi_sha256(dummy, sizeof(dummy)) == 1);
+    /* Both agents are generated from the dwdtoolsrc/open_psi build artifacts. */
+    assert(open_psi_ram_size == 12200);
+    assert(open_psi_packed_size == 3256);
+    assert(open_psi_ram_binary[0] == 0x7e && open_psi_ram_binary[1] == 0x00 &&
+           open_psi_ram_binary[2] == 0x00 && open_psi_ram_binary[3] == 0xea);
 
-    /* 3. Valid stock PSI extraction & verification */
-    fls_file_t *psi_fls = fls_open("/home/iquxae/Projects/gt-s5222_dev/S5222XXMJ1_OXEMJ1/S5222XXMJ1_psi.fls");
-    if (psi_fls) {
-        const fls_chunk_info_t *c = fls_find_chunk(psi_fls, FLS_TAG_RPSI);
-        assert(c != NULL);
-        size_t sz = 0;
-        const uint8_t *data = fls_get_image_data(psi_fls, c, &sz);
-        assert(data != NULL && sz == 57644);
+    uint8_t x8 = 0;
+    for (size_t i = 0; i < open_psi_ram_size; i++) x8 ^= open_psi_ram_binary[i];
+    assert(x8 == open_psi_ram_checksum);
 
-        int verify_res = flasher_verify_psi_sha256(data, sz);
-        assert(verify_res == 0);
-        fls_close(psi_fls);
-        printf("[+] Stock PSI SHA-256 verified successfully!\n");
-    }
+    x8 = 0;
+    for (size_t i = 0; i < open_psi_packed_size; i++) x8 ^= open_psi_packed_binary[i];
+    assert(x8 == open_psi_packed_checksum);
 
-    /* 4. Verify flasher_config_t skip_psi_sha256 flag */
-    flasher_config_t cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.skip_psi_sha256 = true;
-    assert(cfg.skip_psi_sha256 == true);
+    /* The packed image must carry a valid 512-byte BSR header. */
+    const uint8_t *h = open_psi_packed_binary;
+    assert(h[0] == 0x7e && h[1] == 0x00 && h[2] == 0x00 && h[3] == 0xea); /* b <entry> */
+    assert(memcmp(h + 4, "liHU", 4) == 0);
 
-    printf("[TEST] PSI SHA-256 verification PASSED!\n");
+    uint32_t xor32 = 0;
+    for (int i = 0; i < 127; i++) xor32 ^= le32_at(h + 4 * i);
+    assert(xor32 == le32_at(h + 0x1FC));
+
+    printf("[+] open_psi_ram %zu B (XOR-8 0x%02X), packed %zu B (XOR-8 0x%02X), BSR XOR-32 OK\n",
+           open_psi_ram_size, open_psi_ram_checksum, open_psi_packed_size, open_psi_packed_checksum);
+    printf("[TEST] Built-in Open PSI blobs PASSED!\n");
 }
 
 static void test_slb_multiblock_geometry(void) {
     printf("[TEST] Testing Second Level Bootloader (SLB) multi-block flash geometry...\n");
 
-    fls_file_t *slb = fls_open("/home/iquxae/Projects/gt-s5222_dev/S5222XXMJ1_OXEMJ1/S5222XXMJ1_slb.fls");
+    fls_file_t *slb = fls_open(tpath("S5222XXMJ1_OXEMJ1/S5222XXMJ1_slb.fls"));
     if (slb) {
         const fls_chunk_info_t *c = fls_find_chunk(slb, FLS_TAG_IMAGE_DATA);
         assert(c != NULL);
@@ -477,7 +465,7 @@ static void test_slb_multiblock_geometry(void) {
 static void test_psi_flash_block0_geometry(void) {
     printf("[TEST] Testing Primary Stage Initializer (psi_flash / Block 0) flash geometry...\n");
 
-    fls_file_t *psi = fls_open("/home/iquxae/Projects/gt-s5222_dev/S5222XXMJ1_OXEMJ1/S5222XXMJ1_psi.fls");
+    fls_file_t *psi = fls_open(tpath("S5222XXMJ1_OXEMJ1/S5222XXMJ1_psi.fls"));
     if (psi) {
         const fls_chunk_info_t *c = fls_find_chunk(psi, FLS_TAG_IMAGE_DATA);
         assert(c != NULL);
@@ -614,7 +602,7 @@ static void test_boot_flag_protection_and_geometry(void) {
 
 static void test_dffs_idf_application(void) {
     printf("[TEST] Testing DFFS (IDF@) -> FAT16 -> XSR2 pipeline...\n");
-    const char *dffs_path = "/home/iquxae/Projects/gt-s5222_dev/S5222XXMJ1_OXEMJ1/S5222OXEMJ1_CSC.dffs";
+    const char *dffs_path = tpath("S5222XXMJ1_OXEMJ1/S5222OXEMJ1_CSC.dffs");
     fls_file_t *fls = fls_open(dffs_path);
     assert(fls != NULL);
 
@@ -870,20 +858,32 @@ static void test_ofls_batch_protocol(void) {
 
 int main(int argc, char **argv) {
     printf("=== Running OpenIFWD Unit Tests ===\n");
-    test_protocol_packets();
     test_nvram_safety();
     test_flasher_hexdump();
-    test_psi_sha256_verification();
+    test_builtin_psi_blobs();
     test_slb_multiblock_geometry();
     test_psi_flash_block0_geometry();
     test_bootrom_uart_telemetry();
     test_boot_flag_protection_and_geometry();
 
     const char *sample = (argc >= 2) ? argv[1] : "flashtools/FlashTool_E2_OD/catfish3g.fls";
-    test_fls_parsing(sample);
 
-    /* Test Samsung Star 3 (GT-S5222) firmware files if available */
-    test_fls_parsing("/home/iquxae/Projects/gt-s5222_dev/S5222XXMJ1_OXEMJ1/S5222XXMJ1_psi.fls");
+    /* Samsung Star 3 (GT-S5222) firmware images are not vendored. */
+    char probe[1024];
+    snprintf(probe, sizeof(probe), "%s/S5222XXMJ1_OXEMJ1/S5222XXMJ1_psi.fls", test_root());
+    if (access(probe, R_OK) != 0) {
+        printf("[SKIP] Firmware test images not found under '%s' (set OPENIFWD_TEST_ROOT to the repo root)\n",
+               test_root());
+        if (getenv("OPENIFWD_TEST_REQUIRE")) {
+            fprintf(stderr, "[FAIL] OPENIFWD_TEST_REQUIRE is set but firmware images are missing\n");
+            return 1;
+        }
+        printf("=== All hardware-independent tests passed (image-dependent tests skipped) ===\n");
+        return 0;
+    }
+
+    test_fls_parsing(sample);
+    test_fls_parsing(tpath("S5222XXMJ1_OXEMJ1/S5222XXMJ1_psi.fls"));
     test_firmware_structure();
     test_flash_sections();
     test_fls_payload_extraction();

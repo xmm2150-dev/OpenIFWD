@@ -434,7 +434,7 @@ int flasher_boot_image(flasher_session_t *s, const char *path,
     if (entry_addr == 0U) entry_addr = load_addr;
 
     int rc = -1;
-    if (flasher_start_open_flasher(s) == 0 &&
+    if (flasher_ensure_open_psi(s) == 0 &&
         flasher_ofls_ram_write(s, load_addr, img, img_len) == 0) {
         printf("[+] Verified %zu bytes in SDRAM @ 0x%08X, jumping to 0x%08X...\n",
                img_len, (unsigned int)load_addr, (unsigned int)entry_addr);
@@ -504,7 +504,7 @@ int flasher_flash_pkg(flasher_session_t *s, const char *pkg_path) {
         }
     }
 
-    if (flasher_start_open_flasher(s) != 0) {
+    if (flasher_ensure_open_psi(s) != 0) {
         free(tar);
         return -1;
     }

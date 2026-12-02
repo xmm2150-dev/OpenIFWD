@@ -2,7 +2,6 @@
 #define _DEFAULT_SOURCE
 
 #include "fls.h"
-#include "protocol.h"
 #include "transport.h"
 #include "flasher.h"
 
@@ -30,10 +29,16 @@ static int append_scan_entry(flasher_scan_entry_t **arr, size_t *count, size_t *
 }
 
 static void auto_detect_firmware_files(flasher_config_t *cfg, char *auto_slb, char *auto_bsy, char *auto_cds, char *auto_dffs, size_t buf_sz) {
-    if (!cfg || !cfg->psi_path) return;
+    const char *anchor = cfg ? (cfg->fls_path ? cfg->fls_path :
+                                cfg->slb_path ? cfg->slb_path :
+                                cfg->bsy_path ? cfg->bsy_path :
+                                cfg->cds_path ? cfg->cds_path :
+                                cfg->dffs_path ? cfg->dffs_path :
+                                cfg->flash_psi_path) : NULL;
+    if (!anchor) return;
 
     char dir[512];
-    snprintf(dir, sizeof(dir), "%s", cfg->psi_path);
+    snprintf(dir, sizeof(dir), "%s", anchor);
     char *slash = strrchr(dir, '/');
     if (slash) {
         *slash = '\0';
@@ -90,41 +95,45 @@ static void print_usage(const char *prog) {
     printf(" OpenIFWD - Open Source Infineon Firmware Downloader & RAM Boot Tool\n");
     printf("====================================================================\n");
     printf("Usage: %s <command> [options]\n\n", prog);
+    printf("Device commands use the open-source Stage-1/Stage-2 agent (open_psi_ram),\n");
+    printf("uploaded over USB. Always pass '-p usb'; there is no UART agent path.\n\n");
     printf("Commands:\n");
     printf("  info     <file.fls>               Inspect FLS header, chunks and TOC\n");
     printf("  unpack   <file.fls> [out_dir]     Extract binary chunks from FLS container\n");
     printf("  scan                              Scan for connected phone TTY ports\n");
-    printf("  dump-bootrom -p <port> [-o <file>] Extract 32KB Boot ROM (PMB8815 physical mask ROM 0x00400000)\n");
-    printf("  dump-nvram -p <port> [-o <file>] [--spare] Safely backup 1MB NVRAM/EEPROM (RF calibration data)\n");
-    printf("  dump-otp   -p <port> [-o <file>] [-P <page>] [-c <count>]\n");
+    printf("  dump-bootrom -p usb [-o <file>]   Extract 32KB Boot ROM (PMB8815 physical mask ROM 0x00400000)\n");
+    printf("  dump-nvram -p usb [-o <file>] [--spare] Safely backup 1MB NVRAM/EEPROM (RF calibration data)\n");
+    printf("  dump-otp   -p usb [-o <file>] [-P <page>] [-c <count>]\n");
     printf("                                    Read the OneNAND OTP area (read-only, outside the 1024 blocks)\n");
-    printf("  dump-nand  -p <port> -b <block> -c <count> -o <file> [--spare] [--errlog <file>]\n");
+    printf("  dump-nand  -p usb -b <block> -c <count> -o <file> [--spare] [--errlog <file>]\n");
     printf("                                    Dump OneNAND blocks (default main area; --spare = 2048+64 raw)\n");
-    printf("  dump-memory -p <port> -a <hex> -l <len> -o <file> [-c <chunk>] Read arbitrary memory range\n");
-    printf("  dump-mem   -p <port> -a <hex> -l <len> [-o <file>] Alias for dump-memory\n");
-    printf("  scan-memory -p <port> --psi <file> -o <dir> -r <addr>:<len> [-r ...] [--list <file>]\n");
-    printf("                                    Scan multiple addresses in one RAM Dumper session\n");
-    printf("  scan-pages  -p <port> --psi <file> -o <csv> [--start <hex>] [--end <hex>] [--page-size <hex>]\n");
+    printf("  dump-memory -p usb -a <hex> -l <len> -o <file> [-c <chunk>] Read arbitrary memory range\n");
+    printf("  dump-mem   -p usb -a <hex> -l <len> [-o <file>] Alias for dump-memory\n");
+    printf("  scan-memory -p usb -o <dir> -r <addr>:<len> [-r ...] [--list <file>]\n");
+    printf("                                    Scan multiple addresses in one Open PSI session\n");
+    printf("  scan-pages  -p usb -o <csv> [--start <hex>] [--end <hex>] [--page-size <hex>]\n");
     printf("                                    Map mapped 4K/page MMIO pages into CSV\n");
-    printf("  ram-boot   [-p <port>] -i <file> [--addr 0x60000000] [--entry <hex>]\n");
-    printf("                                    Load & execute .bin/.oimg/.zst/.tar.zst in SDRAM (default usb)\n");
-    printf("  flash-psi  [-p <port>] [-i <file>] Flash Open PSI (builtin or file) to OneNAND Block 0\n");
-    printf("  flash-pkg  [-p <port>] -i <archive.tar.zst> Flash .tar.zst firmware package (manifest.ini)\n");
+    printf("  cpuid      -p usb                 Read CP15 MIDR (CPU ID, expect 0x410FB767)\n");
+    printf("  ram-boot   [-p usb] -i <file> [--addr 0x60000000] [--entry <hex>]\n");
+    printf("                                    Load & execute .bin/.oimg/.zst/.tar.zst in SDRAM\n");
+    printf("  flash-psi  [-p usb] [-i <file> | --psi <file>]\n");
+    printf("                                    Flash Open PSI into OneNAND Block 0 (default: built-in open_psi_packed)\n");
+    printf("  flash-pkg  [-p usb] -i <archive.tar.zst> Flash .tar.zst firmware package (manifest.ini)\n");
     printf("  pack-oimg  -i <in.bin> -o <out.oimg> --addr <hex> [--entry <hex>] [--name <str>]\n");
     printf("                                    Wrap raw binary with 64-byte OIMG header\n");
-    printf("  flash    -p <port> [options]      Flash Samsung Star 3 (GT-S5222) firmware\n");
-    printf("  flasher-boot -p <port>            Bootstrap & start Open Flasher agent in SDRAM\n");
-    printf("  flasher-ping -p <port>            Ping Open Flasher agent\n");
-    printf("  flasher-id   -p <port>            Query OneNAND Manufacturer and Device ID\n");
-    printf("  flasher-read -p <port> -b <block> --page <page> [-o <file>] [-x] [--lines N] [--all] [--spare]\n");
+    printf("  flash    -p usb [options]         Flash Samsung Star 3 (GT-S5222) firmware\n");
+    printf("  flasher-boot -p usb               Upload built-in Open PSI RAM and connect to its OFLS/RDMP server\n");
+    printf("  flasher-ping -p usb               Ping the Open PSI agent\n");
+    printf("  flasher-id   -p usb               Query OneNAND Manufacturer and Device ID\n");
+    printf("  flasher-read -p usb -b <block> --page <page> [-o <file>] [-x] [--lines N] [--all] [--spare]\n");
     printf("                                    Read 2048-byte OneNAND page (hexdump, spare dump, or file)\n");
-    printf("  flasher-erase -p <port> -b <block> [-c <count>] Erase OneNAND block(s)\n");
-    printf("  flasher-write -p <port> -b <block> --page <page> -i <file> Write 2048-byte OneNAND page\n");
-    printf("  flasher-test-ecc -p <port> [-b <block>] Verify OneNAND hardware ECC generation & dump spare\n");
-    printf("  flasher-boot-flag -p <port> [--get] [--set <val>] Query or update firmware Boot Status Flag (Block 995)\n");
-    printf("  flasher-reset -p <port>           Stop Open Flasher RAM agent (power-cycle the phone)\n\n");
+    printf("  flasher-erase -p usb -b <block> [-c <count>] Erase OneNAND block(s)\n");
+    printf("  flasher-write -p usb -b <block> --page <page> -i <file> Write 2048-byte OneNAND page\n");
+    printf("  flasher-test-ecc -p usb [-b <block>] Verify OneNAND hardware ECC generation & dump spare\n");
+    printf("  flasher-boot-flag -p usb [--get] [--set <val>] Query or update firmware Boot Status Flag (Block 995)\n");
+    printf("  flasher-reset -p usb              Stop the Open PSI RAM agent (power-cycle the phone)\n\n");
     printf("Options:\n");
-    printf("  -p, --port <device>     Serial port (/dev/ttyACM0, /dev/ttyUSB0, or 'usb')\n");
+    printf("  -p, --port <device>     Device port: 'usb' (open_psi_ram is a USB agent)\n");
     printf("  --get                   Read current 32-bit Boot Status Flag from Block 995\n");
     printf("  --set <val>             Write 32-bit Boot Status Flag to Block 995 (e.g. 0x00000000, 2)\n");
     printf("  -o, --out, --output <file> Output file for dumps / page read\n");
@@ -134,7 +143,7 @@ static void print_usage(const char *prog) {
     printf("  --errlog <file>         Error log for raw dumps (default: <out>.errlog)\n");
     printf("  -l, --lines <num>       Number of 16-byte hex dump lines to display (default: 8 = 128 bytes)\n");
     printf("  -a, --all, --full       Display full 2048-byte page hex dump (all 128 lines)\n");
-    printf("  -i, --in, --input <file> Input file for page write\n");
+    printf("  -i, --in, --input <file> Input file for page write / PSI image for flash-psi\n");
     printf("  --verify                Verify programmed pages by reading back from physical flash\n");
     printf("  -b, --block, --start-block <num> Starting block for NAND operations (0..1023)\n");
     printf("  -c, --count, --block-count <num> Number of blocks to dump / erase (default: 1)\n");
@@ -152,12 +161,10 @@ static void print_usage(const char *prog) {
     printf("  --csc <file.bin>        Raw binary for CSC partition (Part 4, Block 332..)\n");
     printf("  --bin <file.bin>        Raw binary payload for ram-boot\n");
     printf("  --addr <hex>            Target SDRAM execution address (default: 0x60000000)\n");
-    printf("  --psi <file.fls/bin>    Vendor PSI Stage 1 container (.fls) or raw binary (auto-detected if omitted)\n");
-    printf("  --flash-psi [file.fls]  Flash PSI primary bootloader into OneNAND Block 0 (BSR)\n");
-    printf("  --bsr [file.fls]        Alias for --flash-psi\n");
+    printf("  --psi <file>            PSI image to write to Block 0 (flash-psi only; default: built-in)\n");
+    printf("  --flash-psi [file]      Flash PSI primary bootloader into OneNAND Block 0 (BSR)\n");
+    printf("  --bsr [file]            Alias for --flash-psi\n");
     printf("  --no-flash-psi          Skip writing PSI into Block 0 during full flash\n");
-    printf("  --skip-psi-sha256       Skip SHA-256 integrity verification of PSI binary\n");
-    printf("  --skip-psi-check        Alias for --skip-psi-sha256\n");
     printf("  --slb <file.fls>        Second Level Bootloader (_slb.fls, Block 2..9)\n");
     printf("  --bsy <file.fls>        Baseband system code (_BSY.fls)\n");
     printf("  --cds <file.fls>        Customer Data System (_CDS.fls)\n");
@@ -167,63 +174,57 @@ static void print_usage(const char *prog) {
     printf("  --experimental-dffs     Enable WIP IDF@ / DFFS flashing into IFS\n");
     printf("  --no-auto               Disable automatic detection of companion firmware files\n");
     printf("  --force-auto            Force auto-detection even when specific target files are provided\n");
-    printf("  -b, --baud <rate>       Baud rate (default: 115200)\n");
     printf("  --erase-all             Erase whole non-protected flash before writing\n");
     printf("  --force-dangerous-erase Allow erasing/writing protected calibration & metadata blocks (978..1023)\n");
     printf("  -v, --verbose           Enable verbose logging (hex dumps and USB packet traces)\n");
     printf("  -h, --help              Show this help menu\n\n");
     printf("Examples:\n");
-    printf("  %s flash -p usb --psi S5222XXMJ1_psi.fls --fls S5222XXMJ1_BSY.fls\n", prog);
-    printf("  %s flash -p /dev/ttyUSB0 -b 115200 --psi S5222XXMJ1_psi.fls --fls S5222XXMJ1_BSY.fls\n", prog);
+    printf("  %s flash -p usb --fls S5222XXMJ1_BSY.fls\n", prog);
     printf("  %s flash -p usb --code code.bin --csc csc.bin\n", prog);
+    printf("  %s flash-psi -p usb                       # built-in open_psi_packed.bin -> Block 0\n", prog);
+    printf("  %s flash-psi -p usb -i my_psi_flash.bin   # custom PSI image -> Block 0\n", prog);
+    printf("  %s flash-pkg -p usb -i firmware.tar.zst\n", prog);
     printf("  %s flasher-boot -p usb\n", prog);
-    printf("  %s flasher-id -p /dev/ttyUSB0 -b 115200\n", prog);
+    printf("  %s flasher-id -p usb\n", prog);
     printf("  %s flasher-read -p usb -b 2 --page 0 --hex\n", prog);
-    printf("  %s flasher-read -p /dev/ttyUSB0 -b 0 --page 0 -o block0_page0.bin\n", prog);
+    printf("  %s flasher-read -p usb -b 0 --page 0 -o block0_page0.bin\n", prog);
     printf("  %s flasher-erase -p usb -b 10 -c 1\n", prog);
-    printf("  %s flasher-write -p /dev/ttyUSB0 -b 115200 --psi psi.fls -b 0 -i open_psi_block0.bin\n", prog);
-    printf("  %s flasher-write -p usb -b 0 -i block0_dump.bin\n", prog);
+    printf("  %s flasher-write -p usb -b 0 -i open_psi_block0.bin\n", prog);
     printf("  %s flasher-write -p usb -b 10 --page 0 -i custom_payload.bin\n", prog);
     printf("  %s flasher-boot-flag -p usb --get\n", prog);
     printf("  %s flasher-boot-flag -p usb --set 0x00000000\n", prog);
     printf("  %s dump-bootrom -p usb -o bootrom_pmb8815_32k.bin -v\n", prog);
-    printf("  %s dump-nvram -p /dev/ttyUSB0 -b 115200 -o s5222_nvram_backup.bin -v\n", prog);
+    printf("  %s dump-nvram -p usb -o s5222_nvram_backup.bin -v\n", prog);
     printf("  %s dump-nand -p usb -b 0 -c 1 -o nand_block0_boot.bin -v\n", prog);
     printf("  %s dump-nand -p usb -b 978 -c 8 -o nand_nvram_backup.bin -v\n", prog);
     printf("  %s dump-nand -p usb -b 0 -c 1024 --spare -o nand_full_raw.bin\n", prog);
     printf("  %s dump-nvram -p usb --spare -o nvram_raw.bin\n", prog);
     printf("  %s dump-otp   -p usb -o s5222_otp.bin\n", prog);
     printf("  %s dump-memory -p usb -a 0xFFFF0000 -l 0x10000 -o bootrom_high.bin -v\n", prog);
-    printf("  %s scan-memory -p usb --psi S5222XXMJ1_OXEMJ1/S5222XXMJ1_psi.fls \\\n", prog);
-    printf("      -o scan_out -r 0xE4900000:0x2000 -r 0xE8000000:0x1000\n");
-    printf("  %s scan-pages -p usb --psi S5222XXMJ1_OXEMJ1/S5222XXMJ1_psi.fls \\\n", prog);
-    printf("      -o mmio_pages.csv --start 0xE0000000 --end 0xF0000000\n");
+    printf("  %s scan-memory -p usb -o scan_out -r 0xE4900000:0x2000 -r 0xE8000000:0x1000\n", prog);
+    printf("  %s scan-pages -p usb -o mmio_pages.csv --start 0xE0000000 --end 0xF0000000\n", prog);
+    printf("  %s cpuid -p usb\n", prog);
     printf("  %s ram-boot -p usb --bin my_os.bin --addr 0x60000000\n", prog);
     printf("====================================================================\n");
 }
 
 static flasher_session_t *init_session(const char *port, flasher_config_t *cfg, transport_t **out_trans) {
     if (!port) {
-        fprintf(stderr, "[-] Error: Device port is required (-p usb or -p /dev/ttyUSB0)\n");
+        fprintf(stderr, "[-] Error: Device port is required (-p usb)\n");
         return NULL;
     }
-    cfg->is_usb = (strcmp(port, "usb") == 0);
-    transport_t *trans = NULL;
-    uint32_t baud = cfg->baudrate ? cfg->baudrate : 115200;
-    if (cfg->is_usb) {
-        trans = transport_create_usb();
-        if (!trans || transport_open(trans, NULL, baud) != 0) {
-            fprintf(stderr, "[-] Failed to open direct USB interface\n");
-            if (trans) transport_destroy(trans);
-            return NULL;
-        }
-    } else {
-        trans = transport_create_tty();
-        if (!trans || transport_open(trans, port, baud) != 0) {
-            fprintf(stderr, "[-] Failed to open port %s\n", port);
-            if (trans) transport_destroy(trans);
-            return NULL;
-        }
+    if (strcmp(port, "usb") != 0) {
+        fprintf(stderr, "[-] Error: only '-p usb' is supported.\n");
+        fprintf(stderr, "    The only supported Stage-1 is the open-source open_psi_ram (a USB agent);\n");
+        fprintf(stderr, "    the UART agent path was removed together with the legacy vendor PSI.\n");
+        return NULL;
+    }
+    cfg->is_usb = true;
+    transport_t *trans = transport_create_usb();
+    if (!trans || transport_open(trans, NULL, 0) != 0) {
+        fprintf(stderr, "[-] Failed to open direct USB interface\n");
+        if (trans) transport_destroy(trans);
+        return NULL;
     }
     if (cfg->verbose) {
         transport_set_verbose(trans, true);
@@ -278,18 +279,14 @@ int main(int argc, char **argv) {
         uint32_t entry_addr = 0U;
         flasher_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
-        cfg.baudrate = 115200;
 
         static struct option long_options[] = {
             {"port",    required_argument, 0, 'p'},
-            {"baud",    required_argument, 0, 'b'},
             {"bin",     required_argument, 0, 'i'},
             {"in",      required_argument, 0, 'i'},
             {"input",   required_argument, 0, 'i'},
             {"addr",    required_argument, 0, 1002},
             {"entry",   required_argument, 0, 1004},
-            {"psi",     required_argument, 0, 1003},
-            {"skip-psi-sha256", no_argument, 0, 1020},
             {"verbose", no_argument,       0, 'v'},
             {"help",    no_argument,       0, 'h'},
             {0, 0, 0, 0}
@@ -297,15 +294,12 @@ int main(int argc, char **argv) {
 
         optind = 2;
         int opt, opt_idx = 0;
-        while ((opt = getopt_long(argc, argv, "p:b:i:vh", long_options, &opt_idx)) != -1) {
+        while ((opt = getopt_long(argc, argv, "p:i:vh", long_options, &opt_idx)) != -1) {
             switch (opt) {
                 case 'p': port = optarg; break;
-                case 'b': cfg.baudrate = (uint32_t)strtoul(optarg, NULL, 0); break;
                 case 'i': bin_path = optarg; break;
                 case 1002: ram_addr = (uint32_t)strtoul(optarg, NULL, 0); break;
                 case 1004: entry_addr = (uint32_t)strtoul(optarg, NULL, 0); break;
-                case 1003: cfg.psi_path = optarg; break;
-                case 1020: cfg.skip_psi_sha256 = true; break;
                 case 'v': cfg.verbose = true; break;
                 case 'h': print_usage(argv[0]); return 0;
                 default: return 1;
@@ -332,14 +326,12 @@ int main(int argc, char **argv) {
         const char *in_path = NULL;
         flasher_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
-        cfg.baudrate = 115200;
 
         static struct option long_options[] = {
             {"port",    required_argument, 0, 'p'},
             {"in",      required_argument, 0, 'i'},
             {"input",   required_argument, 0, 'i'},
-            {"psi",     required_argument, 0, 1003},
-            {"skip-psi-sha256", no_argument, 0, 1020},
+            {"psi",     required_argument, 0, 'i'},   /* PSI image to write to Block 0 */
             {"verbose", no_argument,       0, 'v'},
             {"help",    no_argument,       0, 'h'},
             {0, 0, 0, 0}
@@ -351,8 +343,6 @@ int main(int argc, char **argv) {
             switch (opt) {
                 case 'p': port = optarg; break;
                 case 'i': in_path = optarg; break;
-                case 1003: cfg.psi_path = optarg; break;
-                case 1020: cfg.skip_psi_sha256 = true; break;
                 case 'v': cfg.verbose = true; break;
                 case 'h': print_usage(argv[0]); return 0;
                 default: return 1;
@@ -375,14 +365,11 @@ int main(int argc, char **argv) {
         const char *pkg_path = NULL;
         flasher_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
-        cfg.baudrate = 115200;
 
         static struct option long_options[] = {
             {"port",    required_argument, 0, 'p'},
             {"in",      required_argument, 0, 'i'},
             {"input",   required_argument, 0, 'i'},
-            {"psi",     required_argument, 0, 1003},
-            {"skip-psi-sha256", no_argument, 0, 1020},
             {"verbose", no_argument,       0, 'v'},
             {"help",    no_argument,       0, 'h'},
             {0, 0, 0, 0}
@@ -394,8 +381,6 @@ int main(int argc, char **argv) {
             switch (opt) {
                 case 'p': port = optarg; break;
                 case 'i': pkg_path = optarg; break;
-                case 1003: cfg.psi_path = optarg; break;
-                case 1020: cfg.skip_psi_sha256 = true; break;
                 case 'v': cfg.verbose = true; break;
                 case 'h': print_usage(argv[0]); return 0;
                 default: return 1;
@@ -460,14 +445,11 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "flash") == 0) {
         flasher_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
-        cfg.baudrate = 115200;
 
         const char *port = NULL;
 
         static struct option long_options[] = {
             {"port",      required_argument, 0, 'p'},
-            {"baud",      required_argument, 0, 'b'},
-            {"psi",       required_argument, 0, 1001},
             {"slb",       required_argument, 0, 1002},
             {"fls",       required_argument, 0, 1010},
             {"code",      required_argument, 0, 1011},
@@ -488,10 +470,6 @@ int main(int argc, char **argv) {
             {"bsr",       optional_argument, 0, 1025},
             {"skip-flash-psi", no_argument,   0, 1026},
             {"no-flash-psi",   no_argument,   0, 1026},
-            {"skip-psi-sha256", no_argument, 0, 1020},
-            {"skip-psi-check",  no_argument, 0, 1020},
-            {"skip-psi-hash",   no_argument, 0, 1020},
-            {"no-psi-check",    no_argument, 0, 1020},
             {"verbose",   no_argument,       0, 'v'},
             {"help",      no_argument,       0, 'h'},
             {0, 0, 0, 0}
@@ -499,11 +477,9 @@ int main(int argc, char **argv) {
 
         optind = 2;
         int opt, opt_idx = 0;
-        while ((opt = getopt_long(argc, argv, "p:b:vh", long_options, &opt_idx)) != -1) {
+        while ((opt = getopt_long(argc, argv, "p:vh", long_options, &opt_idx)) != -1) {
             switch (opt) {
                 case 'p': port = optarg; break;
-                case 'b': cfg.baudrate = (uint32_t)atoi(optarg); break;
-                case 1001: cfg.psi_path = optarg; break;
                 case 1002: cfg.slb_path = optarg; break;
                 case 1010: cfg.fls_path = optarg; break;
                 case 1011: cfg.code_path = optarg; break;
@@ -519,7 +495,6 @@ int main(int argc, char **argv) {
                 case 1013: cfg.no_auto = true; break;
                 case 1014: cfg.force_auto = true; break;
                 case 1025:
-                    cfg.flash_psi = true;
                     if (optarg) {
                         cfg.flash_psi_path = optarg;
                     } else if (optind < argc && argv[optind] && argv[optind][0] != '-') {
@@ -529,7 +504,6 @@ int main(int argc, char **argv) {
                 case 1026:
                     cfg.no_flash_psi = true;
                     break;
-                case 1020: cfg.skip_psi_sha256 = true; break;
                 case 'v': cfg.verbose = true; break;
                 case 'h': print_usage(argv[0]); return 0;
                 default: return 1;
@@ -537,7 +511,7 @@ int main(int argc, char **argv) {
         }
 
         if (!port) {
-            fprintf(stderr, "[-] Error: Serial port is required (-p /dev/ttyACM0 or -p usb)\n");
+            fprintf(stderr, "[-] Error: Port is required (-p usb)\n");
             return 1;
         }
 
@@ -551,9 +525,7 @@ int main(int argc, char **argv) {
         bool has_explicit_targets = (cfg.fls_path != NULL || cfg.slb_path != NULL ||
                                      cfg.bsy_path != NULL || cfg.code_path != NULL ||
                                      cfg.csc_path != NULL || cfg.cds_path != NULL ||
-                                     cfg.dffs_path != NULL || cfg.psi_path != NULL ||
-                                     cfg.flash_psi ||
-                                     cfg.flash_psi_path != NULL);
+                                     cfg.dffs_path != NULL || cfg.flash_psi_path != NULL);
 
         if (!cfg.no_auto && (!has_explicit_targets || cfg.force_auto)) {
             auto_detect_firmware_files(&cfg, auto_slb, auto_bsy, auto_cds, auto_dffs, sizeof(auto_bsy));
@@ -576,17 +548,10 @@ int main(int argc, char **argv) {
         const char *out_path = "bootrom_pmb8815_32k.bin";
         flasher_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
-        cfg.baudrate = 115200;
 
         static struct option long_options[] = {
             {"port",      required_argument, 0, 'p'},
-            {"baud",      required_argument, 0, 'b'},
             {"out",       required_argument, 0, 'o'},
-            {"psi",       required_argument, 0, 1001},
-            {"skip-psi-sha256", no_argument, 0, 1020},
-            {"skip-psi-check",  no_argument, 0, 1020},
-            {"skip-psi-hash",   no_argument, 0, 1020},
-            {"no-psi-check",    no_argument, 0, 1020},
             {"verbose",   no_argument,       0, 'v'},
             {"help",      no_argument,       0, 'h'},
             {0, 0, 0, 0}
@@ -594,13 +559,10 @@ int main(int argc, char **argv) {
 
         optind = 2;
         int opt, opt_idx = 0;
-        while ((opt = getopt_long(argc, argv, "p:b:o:vh", long_options, &opt_idx)) != -1) {
+        while ((opt = getopt_long(argc, argv, "p:o:vh", long_options, &opt_idx)) != -1) {
             switch (opt) {
                 case 'p': port = optarg; break;
-                case 'b': cfg.baudrate = (uint32_t)strtoul(optarg, NULL, 0); break;
                 case 'o': out_path = optarg; break;
-                case 1001: cfg.psi_path = optarg; break;
-                case 1020: cfg.skip_psi_sha256 = true; break;
                 case 'v': cfg.verbose = true; break;
                 case 'h': print_usage(argv[0]); return 0;
                 default: return 1;
@@ -624,16 +586,9 @@ int main(int argc, char **argv) {
         bool raw_mode = false;
         flasher_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
-        cfg.baudrate = 115200;
 
         static struct option long_options[] = {
             {"port",      required_argument, 0, 'p'},
-            {"baud",      required_argument, 0, 'b'},
-            {"psi",       required_argument, 0, 1001},
-            {"skip-psi-sha256", no_argument, 0, 1020},
-            {"skip-psi-check",  no_argument, 0, 1020},
-            {"skip-psi-hash",   no_argument, 0, 1020},
-            {"no-psi-check",    no_argument, 0, 1020},
             {"out",       required_argument, 0, 'o'},
             {"spare",     no_argument,       0, 1060},
             {"raw",       no_argument,       0, 1060},
@@ -645,15 +600,12 @@ int main(int argc, char **argv) {
 
         optind = 2;
         int opt, opt_idx = 0;
-        while ((opt = getopt_long(argc, argv, "p:b:o:vh", long_options, &opt_idx)) != -1) {
+        while ((opt = getopt_long(argc, argv, "p:o:vh", long_options, &opt_idx)) != -1) {
             switch (opt) {
                 case 'p': port = optarg; break;
-                case 'b': cfg.baudrate = (uint32_t)strtoul(optarg, NULL, 0); break;
                 case 'o': out_path = optarg; break;
                 case 1060: raw_mode = true; break;
                 case 1061: errlog_path = optarg; break;
-                case 1001: cfg.psi_path = optarg; break;
-                case 1020: cfg.skip_psi_sha256 = true; break;
                 case 'v': cfg.verbose = true; break;
                 case 'h': print_usage(argv[0]); return 0;
                 default: return 1;
@@ -680,16 +632,9 @@ int main(int argc, char **argv) {
         uint32_t page_count = ONENAND_OTP_PAGES;
         flasher_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
-        cfg.baudrate = 115200;
 
         static struct option long_options[] = {
             {"port",      required_argument, 0, 'p'},
-            {"baud",      required_argument, 0, 'b'},
-            {"psi",       required_argument, 0, 1001},
-            {"skip-psi-sha256", no_argument, 0, 1020},
-            {"skip-psi-check",  no_argument, 0, 1020},
-            {"skip-psi-hash",   no_argument, 0, 1020},
-            {"no-psi-check",    no_argument, 0, 1020},
             {"out",       required_argument, 0, 'o'},
             {"page",      required_argument, 0, 'P'},
             {"count",     required_argument, 0, 'c'},
@@ -700,15 +645,12 @@ int main(int argc, char **argv) {
 
         optind = 2;
         int opt, opt_idx = 0;
-        while ((opt = getopt_long(argc, argv, "p:b:o:P:c:vh", long_options, &opt_idx)) != -1) {
+        while ((opt = getopt_long(argc, argv, "p:o:P:c:vh", long_options, &opt_idx)) != -1) {
             switch (opt) {
                 case 'p': port = optarg; break;
-                case 'b': cfg.baudrate = (uint32_t)strtoul(optarg, NULL, 0); break;
                 case 'o': out_path = optarg; break;
                 case 'P': page_start = (uint32_t)strtoul(optarg, NULL, 0); break;
                 case 'c': page_count = (uint32_t)strtoul(optarg, NULL, 0); break;
-                case 1001: cfg.psi_path = optarg; break;
-                case 1020: cfg.skip_psi_sha256 = true; break;
                 case 'v': cfg.verbose = true; break;
                 case 'h': print_usage(argv[0]); return 0;
                 default: return 1;
@@ -726,33 +668,24 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(cmd, "cpuid") == 0) {
-        /* Read CP15 MIDR on target and print it. Requires the CPUID-enabled
-           ram_dumper agent (stashes 0x60070000). Read-only; additive. */
+        /* Read CP15 MIDR on target and print it. open_psi_ram stashes
+           CP15 c0 (MIDR) at 0x60070000 before the beacon; we read it back
+           over USB with RDMP READ. Read-only. */
         const char *port = NULL;
         flasher_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
-        cfg.baudrate = 115200;
 
         static struct option long_options[] = {
             {"port",      required_argument, 0, 'p'},
-            {"baud",      required_argument, 0, 'b'},
-            {"psi",       required_argument, 0, 1001},
-            {"skip-psi-sha256", no_argument, 0, 1020},
-            {"skip-psi-check",  no_argument, 0, 1020},
-            {"skip-psi-hash",   no_argument, 0, 1020},
-            {"no-psi-check",    no_argument, 0, 1020},
             {"verbose",   no_argument, 0, 'v'},
             {"help",      no_argument, 0, 'h'}
         };
 
         optind = 2;
         int opt, opt_idx = 0;
-        while ((opt = getopt_long(argc, argv, "p:b:vh", long_options, &opt_idx)) != -1) {
+        while ((opt = getopt_long(argc, argv, "p:vh", long_options, &opt_idx)) != -1) {
             switch (opt) {
                 case 'p': port = optarg; break;
-                case 'b': cfg.baudrate = (uint32_t)strtoul(optarg, NULL, 0); break;
-                case 1001: cfg.psi_path = optarg; break;
-                case 1020: cfg.skip_psi_sha256 = true; break;
                 case 'v': cfg.verbose = true; break;
                 case 'h': print_usage(argv[0]); return 0;
                 default: return 1;
@@ -760,7 +693,7 @@ int main(int argc, char **argv) {
         }
 
         if (!port) {
-            fprintf(stderr, "[-] Error: Port is required (-p usb or -p /dev/ttyACM0)\n");
+            fprintf(stderr, "[-] Error: Port is required (-p usb)\n");
             return 1;
         }
 
@@ -824,11 +757,9 @@ int main(int argc, char **argv) {
         bool len_set = false;
         flasher_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
-        cfg.baudrate = 115200;
 
         static struct option long_options[] = {
             {"port",       required_argument, 0, 'p'},
-            {"baud",       required_argument, 0, 'b'},
             {"addr",       required_argument, 0, 'a'},
             {"address",    required_argument, 0, 'a'},
             {"len",        required_argument, 0, 'l'},
@@ -837,11 +768,6 @@ int main(int argc, char **argv) {
             {"output",     required_argument, 0, 'o'},
             {"chunk",      required_argument, 0, 'c'},
             {"chunk-size", required_argument, 0, 'c'},
-            {"psi",        required_argument, 0, 1001},
-            {"skip-psi-sha256", no_argument, 0, 1020},
-            {"skip-psi-check",  no_argument, 0, 1020},
-            {"skip-psi-hash",   no_argument, 0, 1020},
-            {"no-psi-check",    no_argument, 0, 1020},
             {"verbose",    no_argument,       0, 'v'},
             {"help",       no_argument,       0, 'h'},
             {0, 0, 0, 0}
@@ -849,16 +775,13 @@ int main(int argc, char **argv) {
 
         optind = 2;
         int opt, opt_idx = 0;
-        while ((opt = getopt_long(argc, argv, "p:b:a:l:o:c:vh", long_options, &opt_idx)) != -1) {
+        while ((opt = getopt_long(argc, argv, "p:a:l:o:c:vh", long_options, &opt_idx)) != -1) {
             switch (opt) {
                 case 'p': port = optarg; break;
-                case 'b': cfg.baudrate = (uint32_t)strtoul(optarg, NULL, 0); break;
                 case 'a': addr = (uint32_t)strtoul(optarg, NULL, 0); addr_set = true; break;
                 case 'l': len = (uint32_t)strtoul(optarg, NULL, 0); len_set = true; break;
                 case 'o': out_path = optarg; break;
                 case 'c': chunk_size = (uint32_t)strtoul(optarg, NULL, 0); break;
-                case 1001: cfg.psi_path = optarg; break;
-                case 1020: cfg.skip_psi_sha256 = true; break;
                 case 'v': cfg.verbose = true; break;
                 case 'h': print_usage(argv[0]); return 0;
                 default: return 1;
@@ -866,7 +789,7 @@ int main(int argc, char **argv) {
         }
 
         if (!port) {
-            fprintf(stderr, "[-] Error: Port is required (-p usb or -p /dev/ttyACM0)\n");
+            fprintf(stderr, "[-] Error: Port is required (-p usb)\n");
             return 1;
         }
 
@@ -888,10 +811,6 @@ int main(int argc, char **argv) {
             chunk_size = 2048;
         }
 
-        if (cfg.psi_path) {
-            printf("[*] CLI dump-memory: Configured custom PSI path: %s\n", cfg.psi_path);
-        }
-
         transport_t *trans = NULL;
         flasher_session_t *session = init_session(port, &cfg, &trans);
         if (!session) return 1;
@@ -910,20 +829,13 @@ int main(int argc, char **argv) {
         size_t entry_count = 0, entry_cap = 0;
         flasher_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
-        cfg.baudrate = 115200;
 
         static struct option long_options[] = {
             {"port",       required_argument, 0, 'p'},
-            {"baud",       required_argument, 0, 'b'},
             {"out",        required_argument, 0, 'o'},
             {"output",     required_argument, 0, 'o'},
             {"range",      required_argument, 0, 'r'},
             {"list",       required_argument, 0, 1002},
-            {"psi",        required_argument, 0, 1001},
-            {"skip-psi-sha256", no_argument, 0, 1020},
-            {"skip-psi-check",  no_argument, 0, 1020},
-            {"skip-psi-hash",   no_argument, 0, 1020},
-            {"no-psi-check",    no_argument, 0, 1020},
             {"verbose",    no_argument,       0, 'v'},
             {"help",       no_argument,       0, 'h'},
             {0, 0, 0, 0}
@@ -931,10 +843,9 @@ int main(int argc, char **argv) {
 
         optind = 2;
         int opt, opt_idx = 0;
-        while ((opt = getopt_long(argc, argv, "p:b:o:r:vh", long_options, &opt_idx)) != -1) {
+        while ((opt = getopt_long(argc, argv, "p:o:r:vh", long_options, &opt_idx)) != -1) {
             switch (opt) {
                 case 'p': port = optarg; break;
-                case 'b': cfg.baudrate = (uint32_t)strtoul(optarg, NULL, 0); break;
                 case 'o': out_dir = optarg; break;
                 case 'r': {
                     char *sep = strchr(optarg, ':');
@@ -954,8 +865,6 @@ int main(int argc, char **argv) {
                     break;
                 }
                 case 1002: list_path = optarg; break;
-                case 1001: cfg.psi_path = optarg; break;
-                case 1020: cfg.skip_psi_sha256 = true; break;
                 case 'v': cfg.verbose = true; break;
                 case 'h': print_usage(argv[0]); free(entries); return 0;
                 default: free(entries); return 1;
@@ -1023,21 +932,14 @@ int main(int argc, char **argv) {
         uint32_t page_size = 0x1000u;
         flasher_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
-        cfg.baudrate = 115200;
 
         static struct option long_options[] = {
             {"port",       required_argument, 0, 'p'},
-            {"baud",       required_argument, 0, 'b'},
             {"out",        required_argument, 0, 'o'},
             {"output",     required_argument, 0, 'o'},
             {"start",      required_argument, 0, 1003},
             {"end",        required_argument, 0, 1004},
             {"page-size",  required_argument, 0, 1005},
-            {"psi",        required_argument, 0, 1001},
-            {"skip-psi-sha256", no_argument, 0, 1020},
-            {"skip-psi-check",  no_argument, 0, 1020},
-            {"skip-psi-hash",   no_argument, 0, 1020},
-            {"no-psi-check",    no_argument, 0, 1020},
             {"verbose",    no_argument,       0, 'v'},
             {"help",       no_argument,       0, 'h'},
             {0, 0, 0, 0}
@@ -1045,16 +947,13 @@ int main(int argc, char **argv) {
 
         optind = 2;
         int opt, opt_idx = 0;
-        while ((opt = getopt_long(argc, argv, "p:b:o:vh", long_options, &opt_idx)) != -1) {
+        while ((opt = getopt_long(argc, argv, "p:o:vh", long_options, &opt_idx)) != -1) {
             switch (opt) {
                 case 'p': port = optarg; break;
-                case 'b': cfg.baudrate = (uint32_t)strtoul(optarg, NULL, 0); break;
                 case 'o': csv_path = optarg; break;
                 case 1003: start = (uint32_t)strtoul(optarg, NULL, 0); break;
                 case 1004: end = (uint32_t)strtoul(optarg, NULL, 0); break;
                 case 1005: page_size = (uint32_t)strtoul(optarg, NULL, 0); break;
-                case 1001: cfg.psi_path = optarg; break;
-                case 1020: cfg.skip_psi_sha256 = true; break;
                 case 'v': cfg.verbose = true; break;
                 case 'h': print_usage(argv[0]); return 0;
                 default: return 1;
@@ -1090,11 +989,9 @@ int main(int argc, char **argv) {
         const char *errlog_path = NULL;
         flasher_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
-        cfg.baudrate = 115200;
 
         static struct option long_options[] = {
             {"port",        required_argument, 0, 'p'},
-            {"baud",        required_argument, 0, 1030},
             {"block",       required_argument, 0, 'b'},
             {"start-block", required_argument, 0, 'b'},
             {"count",       required_argument, 0, 'c'},
@@ -1104,11 +1001,6 @@ int main(int argc, char **argv) {
             {"spare",       no_argument,       0, 1060},
             {"raw",         no_argument,       0, 1060},
             {"errlog",      required_argument, 0, 1061},
-            {"psi",         required_argument, 0, 1001},
-            {"skip-psi-sha256", no_argument, 0, 1020},
-            {"skip-psi-check",  no_argument, 0, 1020},
-            {"skip-psi-hash",   no_argument, 0, 1020},
-            {"no-psi-check",    no_argument, 0, 1020},
             {"verbose",     no_argument,       0, 'v'},
             {"help",        no_argument,       0, 'h'},
             {0, 0, 0, 0}
@@ -1119,23 +1011,11 @@ int main(int argc, char **argv) {
         while ((opt = getopt_long(argc, argv, "p:b:c:o:vh", long_options, &opt_idx)) != -1) {
             switch (opt) {
                 case 'p': port = optarg; break;
-                case 'b': {
-                    uint32_t val = (uint32_t)strtoul(optarg, NULL, 0);
-                    if (val >= 9600) {
-                        cfg.baudrate = val;
-                    } else {
-                        start_block = val;
-                        block_set = true;
-                    }
-                    break;
-                }
-                case 1030: cfg.baudrate = (uint32_t)strtoul(optarg, NULL, 0); break;
+                case 'b': start_block = (uint32_t)strtoul(optarg, NULL, 0); block_set = true; break;
                 case 'c': block_count = (uint32_t)strtoul(optarg, NULL, 0); break;
                 case 'o': out_path = optarg; break;
                 case 1060: raw_mode = true; break;
                 case 1061: errlog_path = optarg; break;
-                case 1001: cfg.psi_path = optarg; break;
-                case 1020: cfg.skip_psi_sha256 = true; break;
                 case 'v': cfg.verbose = true; break;
                 case 'h': print_usage(argv[0]); return 0;
                 default: return 1;
@@ -1143,7 +1023,7 @@ int main(int argc, char **argv) {
         }
 
         if (!port) {
-            fprintf(stderr, "[-] Error: Port is required (-p usb or -p /dev/ttyACM0)\n");
+            fprintf(stderr, "[-] Error: Port is required (-p usb)\n");
             return 1;
         }
 
@@ -1179,16 +1059,9 @@ int main(int argc, char **argv) {
         const char *port = NULL;
         flasher_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
-        cfg.baudrate = 115200;
 
         static struct option long_options[] = {
             {"port",      required_argument, 0, 'p'},
-            {"baud",      required_argument, 0, 'b'},
-            {"psi",       required_argument, 0, 1001},
-            {"skip-psi-sha256", no_argument, 0, 1020},
-            {"skip-psi-check",  no_argument, 0, 1020},
-            {"skip-psi-hash",   no_argument, 0, 1020},
-            {"no-psi-check",    no_argument, 0, 1020},
             {"verbose",   no_argument,       0, 'v'},
             {"help",      no_argument,       0, 'h'},
             {0, 0, 0, 0}
@@ -1196,12 +1069,9 @@ int main(int argc, char **argv) {
 
         optind = 2;
         int opt, opt_idx = 0;
-        while ((opt = getopt_long(argc, argv, "p:b:vh", long_options, &opt_idx)) != -1) {
+        while ((opt = getopt_long(argc, argv, "p:vh", long_options, &opt_idx)) != -1) {
             switch (opt) {
                 case 'p': port = optarg; break;
-                case 'b': cfg.baudrate = (uint32_t)strtoul(optarg, NULL, 0); break;
-                case 1001: cfg.psi_path = optarg; break;
-                case 1020: cfg.skip_psi_sha256 = true; break;
                 case 'v': cfg.verbose = true; break;
                 case 'h': print_usage(argv[0]); return 0;
                 default: return 1;
@@ -1212,7 +1082,7 @@ int main(int argc, char **argv) {
         flasher_session_t *session = init_session(port, &cfg, &trans);
         if (!session) return 1;
 
-        int res = flasher_start_open_flasher(session);
+        int res = flasher_ensure_open_psi(session);
         flasher_destroy(session);
         transport_destroy(trans);
         return res;
@@ -1222,16 +1092,9 @@ int main(int argc, char **argv) {
         const char *port = NULL;
         flasher_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
-        cfg.baudrate = 115200;
 
         static struct option long_options[] = {
             {"port",      required_argument, 0, 'p'},
-            {"baud",      required_argument, 0, 'b'},
-            {"psi",       required_argument, 0, 1001},
-            {"skip-psi-sha256", no_argument, 0, 1020},
-            {"skip-psi-check",  no_argument, 0, 1020},
-            {"skip-psi-hash",   no_argument, 0, 1020},
-            {"no-psi-check",    no_argument, 0, 1020},
             {"verbose",   no_argument,       0, 'v'},
             {"help",      no_argument,       0, 'h'},
             {0, 0, 0, 0}
@@ -1239,12 +1102,9 @@ int main(int argc, char **argv) {
 
         optind = 2;
         int opt, opt_idx = 0;
-        while ((opt = getopt_long(argc, argv, "p:b:vh", long_options, &opt_idx)) != -1) {
+        while ((opt = getopt_long(argc, argv, "p:vh", long_options, &opt_idx)) != -1) {
             switch (opt) {
                 case 'p': port = optarg; break;
-                case 'b': cfg.baudrate = (uint32_t)strtoul(optarg, NULL, 0); break;
-                case 1001: cfg.psi_path = optarg; break;
-                case 1020: cfg.skip_psi_sha256 = true; break;
                 case 'v': cfg.verbose = true; break;
                 case 'h': print_usage(argv[0]); return 0;
                 default: return 1;
@@ -1265,16 +1125,9 @@ int main(int argc, char **argv) {
         const char *port = NULL;
         flasher_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
-        cfg.baudrate = 115200;
 
         static struct option long_options[] = {
             {"port",      required_argument, 0, 'p'},
-            {"baud",      required_argument, 0, 'b'},
-            {"psi",       required_argument, 0, 1001},
-            {"skip-psi-sha256", no_argument, 0, 1020},
-            {"skip-psi-check",  no_argument, 0, 1020},
-            {"skip-psi-hash",   no_argument, 0, 1020},
-            {"no-psi-check",    no_argument, 0, 1020},
             {"verbose",   no_argument,       0, 'v'},
             {"help",      no_argument,       0, 'h'},
             {0, 0, 0, 0}
@@ -1282,12 +1135,9 @@ int main(int argc, char **argv) {
 
         optind = 2;
         int opt, opt_idx = 0;
-        while ((opt = getopt_long(argc, argv, "p:b:vh", long_options, &opt_idx)) != -1) {
+        while ((opt = getopt_long(argc, argv, "p:vh", long_options, &opt_idx)) != -1) {
             switch (opt) {
                 case 'p': port = optarg; break;
-                case 'b': cfg.baudrate = (uint32_t)strtoul(optarg, NULL, 0); break;
-                case 1001: cfg.psi_path = optarg; break;
-                case 1020: cfg.skip_psi_sha256 = true; break;
                 case 'v': cfg.verbose = true; break;
                 case 'h': print_usage(argv[0]); return 0;
                 default: return 1;
@@ -1316,11 +1166,9 @@ int main(int argc, char **argv) {
         size_t max_lines = 8; /* Default: 8 lines = 128 bytes */
         flasher_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
-        cfg.baudrate = 115200;
 
         static struct option long_options[] = {
             {"port",      required_argument, 0, 'd'},
-            {"baud",      required_argument, 0, 1030},
             {"block",     required_argument, 0, 'b'},
             {"page",      required_argument, 0, 'P'},
             {"out",       required_argument, 0, 'o'},
@@ -1329,11 +1177,6 @@ int main(int argc, char **argv) {
             {"lines",     required_argument, 0, 'l'},
             {"all",       no_argument,       0, 'a'},
             {"full",      no_argument,       0, 'a'},
-            {"psi",       required_argument, 0, 1001},
-            {"skip-psi-sha256", no_argument, 0, 1020},
-            {"skip-psi-check",  no_argument, 0, 1020},
-            {"skip-psi-hash",   no_argument, 0, 1020},
-            {"no-psi-check",    no_argument, 0, 1020},
             {"verbose",   no_argument,       0, 'v'},
             {"help",      no_argument,       0, 'h'},
             {0, 0, 0, 0}
@@ -1344,16 +1187,7 @@ int main(int argc, char **argv) {
         while ((opt = getopt_long(argc, argv, "d:b:P:p:o:l:n:xavh", long_options, &opt_idx)) != -1) {
             switch (opt) {
                 case 'd': port = optarg; break;
-                case 'b': {
-                    uint32_t val = (uint32_t)strtoul(optarg, NULL, 0);
-                    if (val >= 9600) {
-                        cfg.baudrate = val;
-                    } else {
-                        block = val;
-                    }
-                    break;
-                }
-                case 1030: cfg.baudrate = (uint32_t)strtoul(optarg, NULL, 0); break;
+                case 'b': block = (uint32_t)strtoul(optarg, NULL, 0); break;
                 case 'P': page = (uint32_t)strtoul(optarg, NULL, 0); break;
                 case 'p':
                     if (optarg[0] >= '0' && optarg[0] <= '9') {
@@ -1375,8 +1209,6 @@ int main(int argc, char **argv) {
                     hex_mode = true;
                     max_lines = 0;
                     break;
-                case 1001: cfg.psi_path = optarg; break;
-                case 1020: cfg.skip_psi_sha256 = true; break;
                 case 'v': cfg.verbose = true; break;
                 case 'h': print_usage(argv[0]); return 0;
                 default: return 1;
@@ -1396,7 +1228,7 @@ int main(int argc, char **argv) {
         uint8_t spare_buf[64];
         int res;
         if (dump_spare) {
-            if (flasher_start_open_flasher(session) != 0) {
+            if (flasher_ensure_open_psi(session) != 0) {
                 fprintf(stderr, "[-] Failed to start Open Flasher for spare-area read\n");
                 flasher_destroy(session);
                 transport_destroy(trans);
@@ -1455,17 +1287,10 @@ int main(int argc, char **argv) {
         uint32_t block = 10; /* Default test scratch block: 10 */
         flasher_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
-        cfg.baudrate = 115200;
 
         static struct option long_options[] = {
             {"port",      required_argument, 0, 'p'},
-            {"baud",      required_argument, 0, 1030},
             {"block",     required_argument, 0, 'b'},
-            {"psi",       required_argument, 0, 1001},
-            {"skip-psi-sha256", no_argument, 0, 1020},
-            {"skip-psi-check",  no_argument, 0, 1020},
-            {"skip-psi-hash",   no_argument, 0, 1020},
-            {"no-psi-check",    no_argument, 0, 1020},
             {"verbose",   no_argument,       0, 'v'},
             {"help",      no_argument,       0, 'h'},
             {0, 0, 0, 0}
@@ -1473,13 +1298,10 @@ int main(int argc, char **argv) {
 
         optind = 2;
         int opt, opt_idx = 0;
-        while ((opt = getopt_long(argc, argv, "p:b:vh", long_options, &opt_idx)) != -1) {
+        while ((opt = getopt_long(argc, argv, "p:vh", long_options, &opt_idx)) != -1) {
             switch (opt) {
                 case 'p': port = optarg; break;
                 case 'b': block = (uint32_t)strtoul(optarg, NULL, 0); break;
-                case 1030: cfg.baudrate = (uint32_t)strtoul(optarg, NULL, 0); break;
-                case 1001: cfg.psi_path = optarg; break;
-                case 1020: cfg.skip_psi_sha256 = true; break;
                 case 'v': cfg.verbose = true; break;
                 case 'h': print_usage(argv[0]); return 0;
                 default: return 1;
@@ -1502,19 +1324,12 @@ int main(int argc, char **argv) {
         uint32_t count = 1;
         flasher_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
-        cfg.baudrate = 115200;
 
         static struct option long_options[] = {
             {"port",      required_argument, 0, 'p'},
-            {"baud",      required_argument, 0, 1030},
             {"block",     required_argument, 0, 'b'},
             {"count",     required_argument, 0, 'c'},
             {"force-dangerous-erase", no_argument, 0, 1002},
-            {"psi",       required_argument, 0, 1001},
-            {"skip-psi-sha256", no_argument, 0, 1020},
-            {"skip-psi-check",  no_argument, 0, 1020},
-            {"skip-psi-hash",   no_argument, 0, 1020},
-            {"no-psi-check",    no_argument, 0, 1020},
             {"verbose",   no_argument,       0, 'v'},
             {"help",      no_argument,       0, 'h'},
             {0, 0, 0, 0}
@@ -1525,20 +1340,9 @@ int main(int argc, char **argv) {
         while ((opt = getopt_long(argc, argv, "p:b:c:vh", long_options, &opt_idx)) != -1) {
             switch (opt) {
                 case 'p': port = optarg; break;
-                case 'b': {
-                    uint32_t val = (uint32_t)strtoul(optarg, NULL, 0);
-                    if (val >= 9600) {
-                        cfg.baudrate = val;
-                    } else {
-                        block = val;
-                    }
-                    break;
-                }
-                case 1030: cfg.baudrate = (uint32_t)strtoul(optarg, NULL, 0); break;
+                case 'b': block = (uint32_t)strtoul(optarg, NULL, 0); break;
                 case 'c': count = (uint32_t)strtoul(optarg, NULL, 0); break;
-                case 1001: cfg.psi_path = optarg; break;
                 case 1002: cfg.force_dangerous_erase = true; break;
-                case 1020: cfg.skip_psi_sha256 = true; break;
                 case 'v': cfg.verbose = true; break;
                 case 'h': print_usage(argv[0]); return 0;
                 default: return 1;
@@ -1564,22 +1368,15 @@ int main(int argc, char **argv) {
         const char *in_path = NULL;
         flasher_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
-        cfg.baudrate = 115200;
 
         static struct option long_options[] = {
             {"port",      required_argument, 0, 'd'},
-            {"baud",      required_argument, 0, 1030},
             {"block",     required_argument, 0, 'b'},
             {"page",      required_argument, 0, 'P'},
             {"input",     required_argument, 0, 'i'},
             {"in",        required_argument, 0, 'i'},
             {"verify",    no_argument,       0, 1050},
             {"force-dangerous-erase", no_argument, 0, 1002},
-            {"psi",       required_argument, 0, 1001},
-            {"skip-psi-sha256", no_argument, 0, 1020},
-            {"skip-psi-check",  no_argument, 0, 1020},
-            {"skip-psi-hash",   no_argument, 0, 1020},
-            {"no-psi-check",    no_argument, 0, 1020},
             {"verbose",   no_argument,       0, 'v'},
             {"help",      no_argument,       0, 'h'},
             {0, 0, 0, 0}
@@ -1590,16 +1387,7 @@ int main(int argc, char **argv) {
         while ((opt = getopt_long(argc, argv, "d:b:P:p:i:vh", long_options, &opt_idx)) != -1) {
             switch (opt) {
                 case 'd': port = optarg; break;
-                case 'b': {
-                    uint32_t val = (uint32_t)strtoul(optarg, NULL, 0);
-                    if (val >= 9600) {
-                        cfg.baudrate = val;
-                    } else {
-                        block = val;
-                    }
-                    break;
-                }
-                case 1030: cfg.baudrate = (uint32_t)strtoul(optarg, NULL, 0); break;
+                case 'b': block = (uint32_t)strtoul(optarg, NULL, 0); break;
                 case 'P':
                     page = (uint32_t)strtoul(optarg, NULL, 0);
                     has_page = true;
@@ -1614,9 +1402,7 @@ int main(int argc, char **argv) {
                     break;
                 case 'i': in_path = optarg; break;
                 case 1050: verify = true; break;
-                case 1001: cfg.psi_path = optarg; break;
                 case 1002: cfg.force_dangerous_erase = true; break;
-                case 1020: cfg.skip_psi_sha256 = true; break;
                 case 'v': cfg.verbose = true; break;
                 case 'h': print_usage(argv[0]); return 0;
                 default: return 1;
@@ -1805,11 +1591,9 @@ int main(int argc, char **argv) {
         const char *port = NULL;
         flasher_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
-        cfg.baudrate = 115200;
 
         static struct option long_options[] = {
             {"port",      required_argument, 0, 'p'},
-            {"baud",      required_argument, 0, 'b'},
             {"verbose",   no_argument,       0, 'v'},
             {"help",      no_argument,       0, 'h'},
             {0, 0, 0, 0}
@@ -1817,10 +1601,9 @@ int main(int argc, char **argv) {
 
         optind = 2;
         int opt, opt_idx = 0;
-        while ((opt = getopt_long(argc, argv, "p:b:vh", long_options, &opt_idx)) != -1) {
+        while ((opt = getopt_long(argc, argv, "p:vh", long_options, &opt_idx)) != -1) {
             switch (opt) {
                 case 'p': port = optarg; break;
-                case 'b': cfg.baudrate = (uint32_t)strtoul(optarg, NULL, 0); break;
                 case 'v': cfg.verbose = true; break;
                 case 'h': print_usage(argv[0]); return 0;
                 default: return 1;
@@ -1844,18 +1627,11 @@ int main(int argc, char **argv) {
         uint32_t set_val = 0;
         flasher_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
-        cfg.baudrate = 115200;
 
         static struct option long_options[] = {
             {"port",      required_argument, 0, 'p'},
-            {"baud",      required_argument, 0, 'b'},
             {"get",       no_argument,       0, 'g'},
             {"set",       required_argument, 0, 's'},
-            {"psi",       required_argument, 0, 1001},
-            {"skip-psi-sha256", no_argument, 0, 1020},
-            {"skip-psi-check",  no_argument, 0, 1020},
-            {"skip-psi-hash",   no_argument, 0, 1020},
-            {"no-psi-check",    no_argument, 0, 1020},
             {"verbose",   no_argument,       0, 'v'},
             {"help",      no_argument,       0, 'h'},
             {0, 0, 0, 0}
@@ -1863,17 +1639,14 @@ int main(int argc, char **argv) {
 
         optind = 2;
         int opt, opt_idx = 0;
-        while ((opt = getopt_long(argc, argv, "p:b:gs:vh", long_options, &opt_idx)) != -1) {
+        while ((opt = getopt_long(argc, argv, "p:gs:vh", long_options, &opt_idx)) != -1) {
             switch (opt) {
                 case 'p': port = optarg; break;
-                case 'b': cfg.baudrate = (uint32_t)strtoul(optarg, NULL, 0); break;
                 case 'g': do_get = true; break;
                 case 's':
                     do_set = true;
                     set_val = (uint32_t)strtoul(optarg, NULL, 0);
                     break;
-                case 1001: cfg.psi_path = optarg; break;
-                case 1020: cfg.skip_psi_sha256 = true; break;
                 case 'v': cfg.verbose = true; break;
                 case 'h': print_usage(argv[0]); return 0;
                 default: return 1;

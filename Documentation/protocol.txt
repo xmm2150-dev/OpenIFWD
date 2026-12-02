@@ -5,8 +5,15 @@ Target: Infineon PMB8815 / XMM2150 (ARM1176JZF-S, Samsung GT-S5222)
 Author: IQUXAe
 
 This document describes the USB wire protocols between the host tool (openifwd)
-and the open_psi agent, the OIMG kernel image header, and the .tar.zst firmware
-package format.
+and the built-in open_psi agent, the BSR/OIMG image headers, and the .tar.zst
+firmware package format.
+
+openifwd implements a single stage: it uploads the built-in open-source
+open_psi_ram.bin (see section 1) and talks to it directly. There is no vendor
+PSI upload and no separate SDRAM Stage-2 agent: the legacy vendor-PSI path
+(stock psi_ram.bin / *_psi.fls plus the embedded open_flasher / ram_dumper
+agents) has been removed intentionally. All flashing and dumping operations are
+served by open_psi itself.
 
 
 1. Boot Flow and Memory Map
@@ -18,14 +25,15 @@ Two boot paths are supported out of masked Boot ROM:
 
        Boot ROM --(0x30)--> open_psi_ram (SYSRAM 0x00080000)
                                 |
-                                +-- OFLS / RDMP over USB (EP 0x02 OUT, EP 0x83 IN)
+                                +-- 16-byte RESP/PONG beacon on EP 0x83
+                                +-- OFLS v2 (flashing) + RDMP (dumps) over USB
                                 +-- CMD_RAM_WRITE / CMD_RAM_EXEC -> SDRAM payload
 
   2) Autonomous OneNAND boot (KFM1G16Q2C, 1024 blocks x 128 KiB):
 
-       Boot ROM --(Block 0 BSR)--> open_psi (SYSRAM 0x00080000)
+       Boot ROM --(Block 0 BSR)--> open_psi (SYSRAM 0x00080000.., PIC-relocated)
                                        |
-                                       +-- Block 2 Page 0 == "OIMG" -> OS kernel
+                                       +-- Block 2 Page 0 == "OIMG" -> kernel
                                        +-- otherwise -> stock SLB fallback
 
 Memory boundaries:
@@ -44,9 +52,11 @@ when explicitly updating the FUS boot flag (flasher-boot-flag).
 
 2.1. Startup and Readiness Beacon (1-stage)
 
-Once loaded to 0x00080000 via Boot ROM command 0x30, open_psi_ram initializes
-clocks, SDRAM, EBU, and the DWC2 USB controller (0xE2200000), then transmits a
-16-byte readiness beacon on Bulk IN (EP 0x83):
+Once loaded to 0x00080000 via Boot ROM command 0x30 (image size 12200 bytes),
+open_psi_ram initializes
+clocks, SDRAM, EBU, and the DWC2 USB controller (0xE2200000; 0xE4800000 is only
+the PHY/glue wrapper, not the controller base), then transmits a 16-byte
+readiness beacon on Bulk IN (EP 0x83):
 
   Offset  Size  Value
   0x00    4     0x50534552  ("RESP")
@@ -54,11 +64,13 @@ clocks, SDRAM, EBU, and the DWC2 USB controller (0xE2200000), then transmits a
   0x08    4     0x00000002  (OFLS protocol version = 2)
   0x0C    4     0x474E4F50  ("PONG")
 
-openifwd reads EP 0x83 with a 16-byte buffer:
-  - 16 bytes matching "RESP"/"PONG": Stage-2 upload is skipped and openifwd
-    talks directly to open_psi_ram;
-  - 2 bytes (0x00 0xAA): stock PSI is assumed and openifwd falls back to the
-    2-stage upload path (open_flasher / ram_dumper).
+openifwd reads EP 0x83 with a 16-byte buffer and requires exactly this beacon
+(RESP + PONG with status 0). There is no two-stage fallback: stock PSI and the
+open_flasher / ram_dumper SDRAM agents are gone.
+
+openifwd sends Boot ROM command 0x30 as: 1 byte 0x30, u16le length of the
+open_psi_ram image, the image itself, then the XOR-8 checksum byte over the
+image. The Boot ROM acknowledges with 0x01 and hands execution to 0x00080000.
 
 All multi-byte integers on the wire are little-endian.
 
@@ -79,19 +91,22 @@ Device response (EP 0x83 IN):
   struct ofls_resp {
       uint32_t magic;       /* 0x50534552 ("RESP") */
       uint32_t status;      /* 0 = OK, non-zero = error */
-      uint32_t bytes_done;  /* byte/block count or protocol version */
+      uint32_t bytes_done;  /* byte/block count, protocol version, or entry */
       uint32_t crc32;       /* IEEE 802.3 CRC32 (or "PONG") */
   };
 
 Status codes:
   0           OK
-  1           Invalid argument / address / range
+  1           Invalid argument / address / range (also: FLASH_ID mfr != 0x00EC)
   2           OneNAND block erase failure
+              (diagnostics: bytes_done = CTRL_STATUS<<16 | WP_STATUS,
+               crc32 = INT_STATUS)
   3           USB bulk receive failure
   4           OneNAND page program failure
   5           Correctable or uncorrectable ECC warning on read
   6           OneNAND page read failure
   7           OneNAND controller initialization failure
+  8           USB payload CRC32 mismatch (batched write, checked before flashing)
   0xEE01      Protected NVRAM/metadata block (978..1023) rejected
   0xFFFFFFFF  Unknown command
 
@@ -100,31 +115,40 @@ Status codes:
 
   Code  Name                 Description
   0x01  CMD_PING             Link check. Replies with bytes_done=2, crc32="PONG"
-  0x02  CMD_FLASH_ID         Read OneNAND IDs: bytes_done = (mfr << 16) | dev
+  0x02  CMD_FLASH_ID         Read OneNAND IDs: bytes_done = (mfr << 16) | dev;
+                              status 0 only for Samsung (mfr == 0x00EC)
   0x03  CMD_BLOCK_ERASE      Erase length blocks starting at addr
   0x04  CMD_PAGE_WRITE       Receive 2048 B (OUT), program block=addr, page=length
   0x05  CMD_PAGE_READ        Read 2048 B, reply with resp + 2048 B (IN)
   0x06  CMD_RESET            Soft-disconnect USB (DWC2_DCTL |= 2) and halt
-  0x07  CMD_TEST_ECC         Verify HW ECC generation on a test block
+  0x07  CMD_TEST_ECC         Verify HW ECC generation on test block=addr;
+                              reply with resp + 64 B spare-area dump
   0x08  CMD_PAGE_READ_RAW    Read 2048+64 B (main+spare), reply resp + 2112 B
   0x09  CMD_PAGE_WRITE_RAW   Receive 2112 B, program main+spare
   0x0A  CMD_PAGES_WRITE      Batched write (up to 64 pages):
-                             length = (start_page << 16) | count.
-                             Host sends (count * 2048 + 4) B (trailing CRC32)
+                              length = (start_page << 16) | count.
+                              Host sends (count * 2048 + 4) B (trailing CRC32);
+                              device replies bytes_done = count*2048 and echoes
+                              the CRC32 after programming.
   0x0B  CMD_PAGES_WRITE_RAW  Same as 0x0A for 2112 B/page
   0x0C  CMD_PAGES_READ       Batched read (up to 64 pages):
-                             device sends resp, then (count * 2048 + 64) B
-                             (page data + 64-byte per-page status array)
+                              device sends resp, then (count * 2048 + 64) B
+                              (page data + 64-byte per-page status array);
+                              resp.crc32 covers payload + status array.
   0x0D  CMD_PAGES_READ_RAW   Same as 0x0C for 2112 B/page
   0x0E  CMD_RAM_WRITE        Upload payload to SDRAM:
-                             addr in [0x60000000..0x63FFFFFF], 4-byte aligned;
-                             length in [1..16 MiB]. Host sends length bytes.
-                             Device replies with CRC32 of the received buffer.
+                              addr in [0x60000000..0x63FFFFFF], 4-byte aligned;
+                              length in [1..16 MiB]. Host sends length bytes.
+                              Device replies bytes_done = length and crc32 of
+                              the received buffer.
   0x0F  CMD_RAM_EXEC         Jump to loaded code:
-                             addr = entry_addr (SDRAM or SYSRAM).
-                             Device sends resp(status=0), soft-disconnects USB,
-                             flushes write buffer / invalidates I-cache, and
-                             branches to entry_addr in SVC mode.
+                              addr = entry_addr (SDRAM 0x60000000..0x63FFFFFF
+                              or SYSRAM 0x00080000..0x000BFFFF).
+                              Device replies status=0/bytes_done=entry, soft-
+                              disconnects USB, flushes write buffer / invalidates
+                              I-cache, and branches to entry_addr in SVC mode.
+
+The agent stages batched transfers in an SDRAM scratch buffer at 0x60100000.
 
 
 2.4. RDMP Protocol (Memory, Boot ROM, OTP, and NAND Dump)
@@ -138,14 +162,18 @@ Any 16-byte request whose first word is not "OFLS" is dispatched to RDMP:
       uint32_t checksum;  /* magic ^ addr ^ length */
   };
 
-RDMP commands:
+RDMP commands (magic value / wire bytes):
   "PING"  (0x474E4950)  Replies with 4 bytes "PONG" (checksum ignored)
   "READ"  (0x44414552)  Abort-tolerant 32-bit word reads up to 2048 B
                         (Data Abort faults return 0xFFFFFFFF per word)
-  "BROM"  (0x42524F4D)  Direct byte copy from memory/Boot ROM (<= 2048 B)
   "NAND"  (0x444E414E)  Read 2048 B page (block=addr, page=length)
+  "MORB"  (0x42524F4D)  Direct byte copy from memory/Boot ROM (<= 2048 B);
+                        little-endian value 0x42524F4D stores "MORB" on the wire
   "OTPR"  (0x5250544F)  Read OneNAND OTP page (page = addr & 0x3F, 2048 B)
   "REBT"  (0x54424552)  Soft-disconnect USB (DWC2_DCTL |= 2)
+
+Frames with a bad checksum (other than PING) and unknown magics are ignored
+silently. Responses are raw payload bytes.
 
 
 3. BSR Header Format (OneNAND Block 0)
@@ -156,18 +184,43 @@ Masked Boot ROM requires a 512-byte BSR header at the start of Block 0:
   Offset  Size  Description
   0x0000  4     ARM branch instruction: b 0x200 (0xEA00007E)
   0x0004  4     Magic signature "liHU" (0x5548696C in LE)
-  0x0008  500   Zeroes / configuration
+  0x0008  500   Configuration / boot script (see below)
   0x01FC  4     32-bit XOR over the first 127 words (0x0000 .. 0x01F8)
+
+The built-in open_psi_packed.bin (3256 bytes = 512-byte header + payload) uses
+the following header layout (it matches stock psi_flash.bin):
+
+  0x0000  b 0x200                   0xEA00007E
+  0x0004  "liHU"                    0x5548696C
+  0x0008  flags                     0xFFFFD003
+  0x000C  type                      1 (!= 0, != 0xFFFFFFFF)
+  0x0010  payload length            filled by pack_bsr.py
+  0x0014..0x002C  RSA key/sig slots 0xFFFFFFFF (unsigned, accepted on retail)
+  0x0030  load address              0x00080000
+  0x0034  ~load address             0xFFF7FFFF
+  0x0038  OneNAND entry             0x00090200
+  0x003C  "CJKT"                    0x544B4A43
+  0x0050..0x00F8  "FAI " OneNAND boot-ROM command script (verbatim stock copy)
+  0x01F0..0x01F8  0xFFFFFFFF
+  0x01FC  XOR-32 of the first 127 dwords
+
+Host-side validation before flashing Block 0 (flash-psi / flash / flash-pkg,
+type = bsr): "liHU" at +0x04 and the XOR-32 at +0x1FC must both match; the image
+must fit into one 128 KB block.
 
 Physical flash layout uses the EBL 0x600 shift:
   Page 0:       512 B BSR header + 1536 B padding (0xFF)
   Pages 1..N:   open_psi executable code (starting at offset 0x0200 of input)
 
+On OneNAND boot the Boot ROM loads Block 0 at 0x00090000 and jumps to +0x38
+(0x00090200); open_psi PIC-relocates itself down to 0x00080000. On USB 0x30
+boot the image is already placed at 0x00080000 and entered via +0x00.
+
 
 4. OIMG Format (Stage-2 / OS Kernel)
 --------------------------------------------------------------------------------
 
-To boot a custom kernel directly from OneNAND without stock SLB, prepend a
+To boot a custom kernel directly from OneNAND without the stock SLB, prepend a
 64-byte OIMG header to the raw binary (stored starting at Block 2 Page 0):
 
   Offset  Size  Field         Description
@@ -183,10 +236,14 @@ To boot a custom kernel directly from OneNAND without stock SLB, prepend a
 
 open_psi (Block 0) boot behavior:
   1. Reads Block 2, Page 0.
-  2. If magic == "OIMG" and version == 1: loads payload_size bytes into
-     load_addr, verifies CRC32, prepares caches, and branches to entry_addr.
+  2. If magic == "OIMG" and version == 1: validates payload_size, load_addr and
+     entry_addr ranges, streams payload_size bytes to load_addr, verifies CRC32,
+     prepares caches, and branches to entry_addr.
   3. Otherwise: falls back to loading stock SLB (Block 2 Page 2, 139 pages
      into 0x60000000, entry 0x60000400).
+
+pack-oimg produces this header (CLI default load address 0x60008000; --entry
+defaults to load).
 
 
 5. Firmware Package Format (.tar.zst)
@@ -194,7 +251,7 @@ open_psi (Block 0) boot behavior:
 
 Firmware bundles are standard POSIX/ustar tar archives compressed with zstd
 (.tar.zst). The archive must contain a manifest.ini file at its root alongside
-the referenced binary files.
+the referenced binary files. flash-pkg and ram-boot both accept it.
 
 Example manifest.ini:
 
@@ -213,7 +270,8 @@ Example manifest.ini:
 
 Section keys:
   file         Path to payload inside the tar archive (required)
-  block        Starting OneNAND block, 0..977 (required for flash-pkg)
+  block        Starting OneNAND block, 0..977 (required for every section;
+               type = bsr must use block = 0)
   type         bsr  - validate "liHU" + XOR-32 and flash to Block 0 (EBL shift)
                oimg - wrap with 64-byte OIMG header + CRC32 (if not already
                       present) and flash starting at block
@@ -222,20 +280,26 @@ Section keys:
   entry_addr   Entry point (alias: entry; default = load_addr)
   name         Image name for OIMG header (default = section name)
 
-When passed to ram-boot, openifwd selects [ram_boot], [kernel], or the first
-type = oimg section, decompresses the payload in memory, and boots it in SDRAM
-without touching OneNAND.
+flash-pkg validates that every section has file+block and that block < 978
+(NVRAM guard), then flashes sections in manifest order.
+
+When passed to ram-boot, openifwd selects [ram_boot], then [kernel], then the
+first type = oimg section, decompresses the payload in memory, and boots it in
+SDRAM without touching OneNAND.
 
 
 6. openifwd CLI Reference
 --------------------------------------------------------------------------------
 
-By default, openifwd uses the built-in open_psi_ram over USB (no --psi or
---skip-psi-sha256 flags required). Pass --psi <file> to use a stock PSI.
+Device operations use direct USB (-p usb). openifwd always uses the built-in
+open_psi_ram for the Stage-1 upload; no PSI file and no SHA-256 override are
+accepted for the RAM stage. `-b` is always the OneNAND block index (`--block`),
+never a baud rate.
 
-  flash-psi [-p <port>] [-i <file>]
-      Flash Block 0 (BSR). Uses built-in open_psi_packed.bin when -i is omitted.
-      Validates "liHU" and XOR-32 before erasing Block 0.
+  flash-psi [-p <port>] [-i <file> | --psi <file>]
+      Flash Block 0 (BSR). Uses built-in open_psi_packed.bin when no image is
+      given; -i/--psi selects an explicit Block-0 image. Validates "liHU" and
+      XOR-32 before erasing Block 0.
 
   flash-pkg [-p <port>] -i <archive.tar.zst>
       Decompress .tar.zst in memory, validate manifest.ini and NVRAM bounds,
@@ -243,7 +307,29 @@ By default, openifwd uses the built-in open_psi_ram over USB (no --psi or
 
   ram-boot [-p <port>] -i <file> [--addr 0x60000000] [--entry <hex>]
       Upload and execute a payload in SDRAM via open_psi_ram. Accepts raw
-      .bin, .oimg, .zst, and .tar.zst (via manifest.ini).
+      .bin, .oimg, .zst, and .tar.zst (via manifest.ini). Uses CMD_RAM_WRITE
+      (0x0E) + CMD_RAM_EXEC (0x0F).
 
   pack-oimg -i <in.bin> -o <out.oimg> --addr <hex> [--entry <hex>] [--name <str>]
       Prepend a 64-byte OIMG header with CRC32 to a raw binary.
+
+  cpuid [-p <port>]
+      Read CP15 c0 (Main ID Register) from the target and decode it
+      (ARM1176JZF-S / ARMv6KZ, MIDR = 0x410FB767 on GT-S5222).
+
+  flash [-p <port>] [--fls <file.fls>] [--slb ...] [--bsy ...] [--cds ...]
+        [--code <bin>] [--csc <bin>] [--dffs ...] [--flash-psi [file]]
+        [--no-flash-psi] [--no-auto] [--experimental-dffs]
+        [--force-dangerous-erase]
+      Full firmware flash. Block 0 is written with the built-in
+      open_psi_packed.bin unless --flash-psi <file> overrides it;
+      --no-flash-psi skips Block 0.
+
+  dump-bootrom | dump-nvram | dump-otp | dump-nand | dump-memory |
+  scan-memory | scan-pages
+      Diagnostics/dumps over open_psi_ram: RDMP READ/NAND/MORB/OTPR frames for
+      main-area dumps and OFLS v2 batched 0x0C/0x0D frames for --spare dumps.
+
+  flasher-boot | flasher-ping | flasher-id | flasher-read | flasher-write |
+  flasher-erase | flasher-test-ecc | flasher-boot-flag | flasher-reset
+      Direct OneNAND operations via OFLS v2 commands (section 2.3).

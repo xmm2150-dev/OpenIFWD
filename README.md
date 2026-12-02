@@ -2,21 +2,23 @@
 
 Open-source flashing and diagnostic utility for the **Samsung GT-S5222 (Star 3 Duos)** — Infineon **PMB8815 / XMM2150** (`ARM1176JZF-S / ARMv6KZ`, `MIDR 0x410FB767`) + Samsung `KFM1G16Q2C` `128 MB` OneNAND.
 
-Communicates under Linux via `libusb-1.0` (`-p usb`) or UART (`-p /dev/ttyUSB*` / `/dev/ttyACM*`).
+Device communication is **USB-only**: `libusb-1.0`, `-p usb`, Bulk OUT `EP 0x02` / Bulk IN `EP 0x83`. There is no UART Stage-1 path; `scan` still enumerates TTY ports for diagnostics.
 
-> **USB Identity Note:** Mask Boot ROM (`0xE2200000`) enumerates as `0421:0106` (`SCU+0x70` bit 30 = `0`) or `058b:0041` (bit 30 = `1`); PSI/EBL/agent DWC2 (`0xE4800000`) uses `058b:0041`. Both stages share `058b:0041` when bit 30 is set.
+> **USB Identity Note:** the DWC2 controller is at `0xE2200000` (`GSNPSID = 0x4F54270A`) — this is the USB controller used by the mask Boot ROM, the vendor PSI/EBL and our `open_psi`. `0xE4800000` is only the USB PHY/glue wrapper, **not** the controller base. The mask Boot ROM can enumerate as `0421:0106` (`SCU+0x70` bit 30 = `0`) or `058b:0041` (bit 30 = `1`), and `open_psi_ram` re-enumerates as `058b:0041` on the same DWC2 controller; `openifwd` auto-probes the known Infineon/Samsung USB IDs (on GT-S5222 the device is seen as `058b:0041`). The VID:PID therefore does not by itself distinguish the boot stage — distinguish by the readiness beacon / command responses.
 
 ---
 
 ## Architecture & Boot Flow
 
-1. **Boot ROM Handshake:**
-   - **USB (`-p usb`):** Waits for `058b:0041` and uploads vendor Stage-1 PSI (`--psi`, SHA-256 verified against trusted hashes unless `--skip-psi-sha256` is passed) to SYSRAM `0x00080000`.
-   - **UART (`-p /dev/ttyUSB0 -b 115200`):** Sends `"AT"` bursts at 5 ms intervals during power-on handshake and reads the 12-byte telemetry frame (`0xF0 0x0A ... 0xFF`).
-2. **Stage-2 Agent (`open_flasher`, OFLS v2):**
-   Once PSI initializes clocks and `64 MB` SDRAM, `openIFWD` uploads the embedded `open_flasher` agent to `0x60000000` (entry `0x60000400`), replacing proprietary EBL. The agent initializes OneNAND (`0x40000000`) and emits a 16-byte `RESP`/`PONG` beacon on `EP 0x83` with `PROTOCOL_VERSION = 2`.
-3. **Batched Wire Protocol (OFLS v2):**
-   Bulk reads and writes transfer up to 64 pages (`128 KB` main or `135 KB` raw) per USB command using `0x60100000` SDRAM DMA chunks (`32768 B`), pre-write CRC32 verification on the agent, per-page ECC/read status reporting, and automatic fallback if connected to a `v1` agent. See [`docs/OPENIFWD_AND_HARDWARE_SPEC.md`](../docs/OPENIFWD_AND_HARDWARE_SPEC.md).
+`openIFWD` implements **one stage**: it uploads the built-in open-source `open_psi_ram.bin` (`12 200 B`) and talks to it directly. No vendor PSI and no separate SDRAM Stage-2 agent are used.
+
+1. **Boot ROM handshake (USB):** `openifwd` opens the phone's USB device, synchronizes with the Boot ROM (`ATAT` bulk probes until the 12-byte `0xF0 0x0A … 0xFF` identification frame arrives), then sends Boot ROM command `0x30` + `u16le` length + `open_psi_ram_binary` + XOR-8; the Boot ROM acknowledges (`0x01`) and jumps into SYSRAM `0x00080000`.
+2. **Readiness beacon (one-stage open_psi):** `open_psi_ram` initializes clocks/SDRAM/EBU/DWC2 and emits a 16-byte `RESP`/`PONG` beacon on `EP 0x83` (`magic='RESP'`, `status=0`, `bytes_done = protocol version 2`, `crc32='PONG'`). The host then speaks to it directly.
+3. **OFLS v2 + RDMP:** the same agent serves both command groups:
+   - **OFLS v2** for OneNAND work (`0x01..0x0F`): ping, flash ID, block erase, page read/write (main and main+spare), batched page reads/writes (`0x0A..0x0D`, up to 64 pages — a full 128 KB block — per USB command; the agent stages data in its SDRAM batch buffer at `0x60100000`, validates a trailing CRC32 before programming, and tracks per-page ECC/read status), `RAM_WRITE` (`0x0E`) / `RAM_EXEC` (`0x0F`).
+   - **RDMP** for dumps: `PING`, `READ` (abort-tolerant word reads up to 2048 B), `NAND` (2048-byte page), `MORB` (Boot ROM copy), `OTPR` (OneNAND OTP page), `REBT` (soft-disconnect).
+
+Wire format and image/package layouts: [`Documentation/protocol.txt`](Documentation/protocol.txt).
 
 ---
 
@@ -24,9 +26,9 @@ Communicates under Linux via `libusb-1.0` (`-p usb`) or UART (`-p /dev/ttyUSB*` 
 
 | Blocks | Offset | Size | Partition / Contents |
 |---|---|---|---|
-| `0` | `0x00000000` | 128 KB | `BSR` (`psi_flash`) |
+| `0` | `0x00000000` | 128 KB | `BSR` (built-in `open_psi_packed.bin`) |
 | `1` | `0x00020000` | 128 KB | Boot config / metadata |
-| `2..9` | `0x00040000` | 1 MB | `EBL` / `SLB` (payload in blocks `2..4`) |
+| `2..9` | `0x00040000` | 1 MB | `EBL` / `SLB` (payload in blocks `2..4`; Block 2 Page 0 may hold an `OIMG` kernel) |
 | `10..331` | `0x00140000` | 40.25 MB | `CODE` / `BSY` |
 | `332..339` | `0x02980000` | 1 MB | `CSC` / `CDS` (`CJKT` container) |
 | `340..977` | `0x02A80000` | 79.75 MB | `IFS` / `DFFS` (XSR2 + FAT16 filesystem) |
@@ -34,20 +36,26 @@ Communicates under Linux via `libusb-1.0` (`-p usb`) or UART (`-p /dev/ttyUSB*` 
 | `986..997` | `0x07B40000` | 1.5 MB | `STATIC_EEP` (factory calibrations, Product Code, **IMEI** in Block 992 Page 0) |
 | `998..1023` | `0x07CC0000` | 3.25 MB | XSR BBM pool, Block 995 boot flag, `XSRPART` (1022), factory tags (1023) |
 
-> **NVRAM Guard:** Software protection on both host and agent rejects erase/write on blocks `978..1023` (`ERR_NVRAM_PROTECTED = 0xEE01`), except Block `995` for FUS boot-flag updates. Erasing `986..997` destroys factory calibrations and IMEI (`Block 992`). Bypass only via `--force-dangerous-erase`.
+> **NVRAM Guard:** software protection on the host and inside `open_psi` rejects erase/write on blocks `978..1023` (`ERR_NVRAM_PROTECTED = 0xEE01`), except Block `995` for FUS boot-flag updates. Erasing `986..997` destroys factory calibrations and IMEI (`Block 992`). Bypass only via `--force-dangerous-erase`.
 
 ---
 
 ## Capabilities
 
-- **Firmware Flashing (`flash`):** Unpacks Tag 12 payloads (stripping 28-byte subheaders), programs Block 0 (`--flash-psi`), multi-block SLB (`--slb`), `CODE`/`BSY` (`--bsy` / `--fls`), `CSC`/`CDS` (`--cds`), and experimental `IDF@` -> FAT16 -> XSR2 flashing (`--dffs --experimental-dffs`, optional `--format-ifs`). Auto-detects companion `.fls`/`.dffs` files unless `--no-auto` is passed.
+- **Stage-1 management:**
+  - `flash-psi [-i <file> | --psi <file>]` — (re)flash OneNAND Block 0 with the built-in `open_psi_packed.bin` (or an explicit image; `-i` and `--psi` are aliases here), validating the `liHU` signature and the XOR-32 header checksum first.
+  - `flash-pkg -i <archive.tar.zst>` — flash all sections of a `.tar.zst` firmware package described by its `manifest.ini` (`type = bsr|oimg|raw`, `block`, `load_addr`, `entry_addr`); NVRAM bounds are validated.
+  - `pack-oimg -i <in.bin> -o <out.oimg> --addr <hex> [--entry <hex>] [--name <str>]` — prepend a 64-byte `OIMG` header with CRC32.
+  - `ram-boot -i <file> [--addr 0x60000000] [--entry <hex>]` — upload and execute a raw `.bin`, `.oimg`, `.zst` or `.tar.zst` payload in SDRAM through `CMD_RAM_WRITE` / `CMD_RAM_EXEC`.
+- **Firmware Flashing (`flash`):** Block 0 uses the built-in `open_psi_packed.bin` by default (`--flash-psi [file]` overrides, `--no-flash-psi` skips); unpacks Tag 12 payloads (stripping 28-byte subheaders), multi-block SLB (`--slb`), `CODE`/`BSY` (`--bsy` / `--fls`), `CSC`/`CDS` (`--cds`), and experimental `IDF@` -> FAT16 -> XSR2 flashing (`--dffs --experimental-dffs`, optional `--format-ifs`). Auto-detects companion `.fls`/`.dffs` files unless `--no-auto` is passed.
 - **Direct OneNAND Tools (`flasher-*`):** `flasher-boot`, `flasher-ping`, `flasher-id` (`MANUF_ID 0x00EC`, `DEV_ID 0x0030` / `0x0055`), `flasher-erase` (decodes `CTRL_STATUS`/`WP_STATUS`/`INT_STATUS` on failure), `flasher-write` (batch streaming or `--page X` single-page), `flasher-read` (`-x`/`--all`/`--spare`), `flasher-test-ecc`, `flasher-boot-flag` (`--get`/`--set`), `flasher-reset`.
 - **Dumping (`dump-*` / `scan-*`):**
-  - `dump-nand`: main-only (`ram_dumper`, 2048 B/page) or `--spare` (`open_flasher` OFLS v2 batched 2112 B/page + CRC32 + `.errlog`).
+  - `dump-nand`: main area only (`RDMP NAND`, 2048 B/page) or `--spare` (OFLS v2 batched 2112 B/page + CRC32 + `.errlog`).
   - `dump-nvram`: backs up blocks `978..985` (`DYN_EEP`, main or `--spare`).
-  - `dump-bootrom`: reads 32 KB mask Boot ROM at `0x00400000`.
-  - `dump-otp`: read-only OneNAND OTP area (64 pages).
-  - `dump-memory` / `scan-memory` / `scan-pages` / `ram-boot` / `cpuid`.
+  - `dump-bootrom`: reads 32 KB mask Boot ROM at `0x00400000` (`RDMP MORB`).
+  - `dump-otp`: read-only OneNAND OTP area (64 pages, `RDMP OTPR`).
+  - `dump-memory` / `scan-memory` / `scan-pages`: abort-tolerant arbitrary memory/MMIO reads.
+- **CPU identification:** `cpuid` — reads the target `CP15 c0` Main ID Register and reports `MIDR = 0x410FB767` = ARM1176JZF-S (`ARMv6KZ`), r0p7.
 - **FLS Inspection:** `info <file.fls>`, `unpack <file.fls> [out_dir]`.
 - **GTK+ 3 GUI (`openifwd-gui`):** File pickers, USB polling, progress bars, and Polkit (`pkexec`) privilege escalation.
 
@@ -55,14 +63,18 @@ Communicates under Linux via `libusb-1.0` (`-p usb`) or UART (`-p /dev/ttyUSB*` 
 
 ## Build & Test
 
+The repository has **no root Makefile**: build the host tool from its own directory.
+
 ### Dependencies
-- **Arch Linux:** `sudo pacman -S base-devel pkgconf libusb gtk3`
-- **Debian / Ubuntu:** `sudo apt install build-essential pkg-config libusb-1.0-0-dev libgtk-3-dev`
+- **Arch Linux:** `sudo pacman -S base-devel pkgconf libusb gtk3 zstd`
+- **Debian / Ubuntu:** `sudo apt install build-essential pkg-config libusb-1.0-0-dev libgtk-3-dev libzstd-dev`
 
 ### Compile & Run Unit Tests
 ```bash
-make clean && make -j$(nproc)
-make test
+# from the repository root
+make -C openIFWD            # or: cd openIFWD && make
+make -C openIFWD test       # builds and runs test_runner
+make -C openIFWD clean
 ```
 
 Produces `openifwd`, `openifwd-gui`, and `test_runner`.
@@ -72,28 +84,40 @@ Produces `openifwd`, `openifwd-gui`, and `test_runner`.
 ## Usage Examples
 
 ```bash
-# Scan serial/USB ports
+# Scan serial/USB ports (TTY inventory only; device operations are USB)
 ./openifwd scan
 
-# Full firmware flash over USB (auto-detects SLB/CDS/DFFS in directory)
-sudo ./openifwd flash -p usb --psi S5222XXMJ1_psi.fls --fls S5222XXMJ1_BSY.fls
+# (Re)flash Block 0 with the built-in open-source open_psi_packed.bin
+sudo ./openifwd flash-psi -p usb
+
+# Full firmware flash over USB (auto-detects SLB/CDS/DFFS companions).
+# Block 0 is written with the built-in open_psi_packed.bin.
+sudo ./openifwd flash -p usb --fls S5222XXMJ1_BSY.fls
 
 # Selected partitions only (with experimental DFFS -> IFS/XSR2)
-sudo ./openifwd flash -p usb --psi S5222XXMJ1_psi.fls \
+sudo ./openifwd flash -p usb \
     --slb S5222XXMJ1_slb.fls --bsy S5222XXMJ1_BSY.fls \
     --cds S5222XXMJ1_CDS.fls --dffs S5222OXEMJ1_CSC.dffs \
     --experimental-dffs --no-auto
 
+# Flash a .tar.zst firmware package described by its manifest.ini
+sudo ./openifwd flash-pkg -p usb -i firmware.tar.zst
+
+# Upload an OIMG kernel to SDRAM and execute it (without touching OneNAND)
+sudo ./openifwd ram-boot -p usb -i kernel.oimg --addr 0x60008000
+sudo ./openifwd pack-oimg -i kernel.bin -o kernel.oimg --addr 0x60008000 --name catfish-os
+
 # Raw NAND dump (OFLS v2 batched 2112 B/page + CRC32 + errlog)
-sudo ./openifwd dump-nand -p usb -b 0 -c 1024 --spare --psi S5222XXMJ1_psi.fls -o nand_full_raw.bin
+sudo ./openifwd dump-nand -p usb -b 0 -c 1024 --spare -o nand_full_raw.bin
 
 # Safe NVRAM backup (DYN_EEP 978..985) and STATIC_EEP (986..997, contains IMEI)
 sudo ./openifwd dump-nvram -p usb --spare -o nvram_raw.bin
-sudo ./openifwd dump-nand -p usb -b 986 -c 12 --spare --psi S5222XXMJ1_psi.fls -o static_eep_raw.bin
+sudo ./openifwd dump-nand -p usb -b 986 -c 12 --spare -o static_eep_raw.bin
 
-# Boot ROM & OTP dumps
-sudo ./openifwd dump-bootrom -p usb --psi S5222XXMJ1_psi.fls -o bootrom_32k.bin
+# Boot ROM, OTP and CPUID
+sudo ./openifwd dump-bootrom -p usb -o bootrom_32k.bin
 sudo ./openifwd dump-otp -p usb -o s5222_otp.bin
+sudo ./openifwd cpuid -p usb
 
 # Direct page inspection / writing
 sudo ./openifwd flasher-read -p usb -b 2 --page 0 --hex --spare
@@ -104,4 +128,4 @@ sudo ./openifwd flasher-write -p usb -b 10 -i partition_payload.bin --verify
 
 ## License
 
-GPL-3.0-or-later. See [LICENSE](../LICENSE).
+GPL-3.0-or-later. See [LICENSE](LICENSE).

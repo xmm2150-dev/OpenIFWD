@@ -56,7 +56,8 @@ static int usb_open(transport_t *t, const char *device_name, uint32_t baudrate) 
 
     /* Known Samsung & Infineon Vendor IDs */
     static const struct { uint16_t vid; uint16_t pid; } known_devices[] = {
-        { 0x058b, 0x0041 }, /* Infineon Flash Loader utility (Boot ROM) */
+        { 0x0421, 0x0106 }, /* Infineon/Nokia Boot ROM identity (SCU+0x70 bit30=0, class 0xff) */
+        { 0x058b, 0x0041 }, /* Infineon Flash Loader utility (Boot ROM / PSI DWC2) */
         { 0x058b, 0x1141 }, /* Infineon Flash Loader / FlashUSB (EBL) */
         { 0x058b, 0x0015 }, /* Infineon FlashUSB */
         { 0x04e8, 0x6860 }, /* Samsung USB */
