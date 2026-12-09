@@ -590,6 +590,39 @@ int dffs_apply_idf(uint8_t *img, size_t img_size,
 void dffs_build_xsr2_p00(uint8_t *main_2048, uint8_t *spare_64,
                          uint32_t lbn, uint32_t gen,
                          uint32_t erase_cnt, uint32_t active) {
+    /* LBN 0 is the BML superblock/service copy, not a normal data block:
+     * stock dumps (e.g. phys 340) show a zeroed header word set (no A5A5
+     * marker, gen/active/erase all zero, +0x24 = ~0) with the rest of the
+     * page zero-filled, and spare[2]=spare[6]=0. Writing a normal header
+     * here makes BML in CODE reject the volume and format it. */
+    if (lbn == 0U) {
+        memset(main_2048, 0x00, 2048);
+        put_le32(main_2048 + 0x00, 0x00010060U);
+        put_le32(main_2048 + 0x04, 0x0000000FU);
+        put_le32(main_2048 + 0x08, 0x00000001U);
+        memcpy(main_2048 + 0x0C, "XSR2", 4);
+        put_le32(main_2048 + 0x24, 0xFFFFFFFFU); /* ~lbn with lbn=0 */
+        put_le32(main_2048 + 0x40, 0x00000023U); /* IFS partition ID = 0x23 */
+        put_le32(main_2048 + 0x44, ~0x00000023U);
+        memset(spare_64, 0xFF, 64);
+        spare_64[2] = 0x00;
+        spare_64[3] = 0x00;
+        spare_64[4] = 0x00;
+        spare_64[5] = 0xFF;
+        spare_64[6] = 0x00;
+        spare_64[14] = 0x00; /* STL valid header commit mark */
+        return;
+    }
+
+    /* Free-pool blocks (lbn = 0xFFFFFFFF) carry 0xFFFFFFFF in the lbn,
+     * gen, erase-count and +0x24/+0x28 inverse fields (stock phys 408),
+     * not a real erase count or ~lbn. */
+    int is_free = (lbn == 0xFFFFFFFFU);
+    if (is_free) {
+        gen = 0xFFFFFFFFU;
+        erase_cnt = 0xFFFFFFFFU;
+    }
+
     memset(main_2048, 0xFF, 2048);
     put_le32(main_2048 + 0x00, 0x00010060U);
     put_le32(main_2048 + 0x04, 0x0000000FU);
@@ -600,10 +633,10 @@ void dffs_build_xsr2_p00(uint8_t *main_2048, uint8_t *spare_64,
     put_le32(main_2048 + 0x18, 0xA5A5A5A5U);
     put_le32(main_2048 + 0x1C, erase_cnt);
     put_le32(main_2048 + 0x20, active);
-    put_le32(main_2048 + 0x24, ~lbn);
-    put_le32(main_2048 + 0x28, ~gen);
+    put_le32(main_2048 + 0x24, is_free ? 0xFFFFFFFFU : ~lbn);
+    put_le32(main_2048 + 0x28, is_free ? 0xFFFFFFFFU : ~gen);
     put_le32(main_2048 + 0x2C, ~active);
-    if (lbn != 0xFFFFFFFFU) {
+    if (!is_free) {
         put_le32(main_2048 + 0x30, ~0x32525358U); /* ~'XSR2' = 0xCDADACA7 */
         put_le32(main_2048 + 0x34, ~erase_cnt);
     }

@@ -638,6 +638,33 @@ static void test_dffs_idf_application(void) {
     dffs_build_xsr2_data_spare(d_s, 16U);
     assert(d_s[2] == 16U && d_s[3] == (uint8_t)~16U && d_s[4] == 0x08);
 
+    /* LBN 0 superblock copy must match the stock format (phys 340):
+     * zeroed word set, zero-filled tail, spare[2]=spare[6]=0. A normal
+     * data-block header here makes CODE's BML reject the volume. */
+    static const uint8_t stock_lbn0_hdr[72] = {
+        0x60,0x00,0x01,0x00, 0x0f,0x00,0x00,0x00, 0x01,0x00,0x00,0x00, 0x58,0x53,0x52,0x32,
+        0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00,
+        0x00,0x00,0x00,0x00, 0xff,0xff,0xff,0xff, 0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00,
+        0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00,
+        0x23,0x00,0x00,0x00, 0xdc,0xff,0xff,0xff
+    };
+    dffs_build_xsr2_p00(p00_m, p00_s, 0U, 0U, 0U, 1U);
+    assert(memcmp(p00_m, stock_lbn0_hdr, sizeof(stock_lbn0_hdr)) == 0);
+    assert(p00_s[2] == 0x00 && p00_s[3] == 0x00 && p00_s[4] == 0x00 && p00_s[6] == 0x00 &&
+           p00_s[14] == 0x00);
+    bool lbn0_tail_zero = true;
+    for (size_t i = 72; i < 2048; i++) {
+        if (p00_m[i] != 0x00) { lbn0_tail_zero = false; break; }
+    }
+    assert(lbn0_tail_zero);
+
+    /* Free-pool header must match stock phys 408: 0xFFFFFFFF in the lbn,
+     * gen, erase-count and +0x24/+0x28 fields. */
+    dffs_build_xsr2_p00(p00_m, p00_s, 0xFFFFFFFFU, 0xFFFFFFFFU, 123U, 1U);
+    assert(memcmp(p00_m + 0x10, (const uint8_t *)"\xff\xff\xff\xff\xff\xff\xff\xff\xa5\xa5\xa5\xa5", 12) == 0);
+    assert(memcmp(p00_m + 0x1C, (const uint8_t *)"\xff\xff\xff\xff\x01\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff", 16) == 0);
+    assert(p00_s[2] == 0x01 && p00_s[14] == 0x00);
+
     FILE *out = fopen("/tmp/test_dffs_out.img", "wb");
     if (out) {
         fwrite(img, 1, IFS_FAT16_IMAGE_SIZE, out);

@@ -129,7 +129,7 @@ static void print_usage(const char *prog) {
     printf("  flasher-read -p usb -b <block> --page <page> [-o <file>] [-x] [--lines N] [--all] [--spare]\n");
     printf("                                    Read 2048-byte OneNAND page (hexdump, spare dump, or file)\n");
     printf("  flasher-erase -p usb -b <block> [-c <count>] Erase OneNAND block(s)\n");
-    printf("  flasher-write -p usb -b <block> --page <page> -i <file> Write 2048-byte OneNAND page\n");
+    printf("  flasher-write -p usb -b <block> [--page <page>] -i <file> [--verify] [--raw] Write page(s); --raw = main+spare (2112 B/page)\n");
     printf("  flasher-test-ecc -p usb -b <block> --yes  DESTRUCTIVE: erase block, verify HW ECC generation\n");
     printf("  flasher-boot-flag -p usb [--get] [--set <val>] Query or update firmware Boot Status Flag (Block 995)\n");
     printf("  flasher-reset -p usb              Stop the Open PSI RAM agent (power-cycle the phone)\n\n");
@@ -1441,6 +1441,7 @@ int main(int argc, char **argv) {
         uint32_t page = 0;
         bool has_page = false;
         bool verify = false;
+        bool raw_write = false; /* --raw/--spare: 2112 B/page main+spare streaming write */
         const char *in_path = NULL;
         flasher_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
@@ -1452,6 +1453,8 @@ int main(int argc, char **argv) {
             {"input",     required_argument, 0, 'i'},
             {"in",        required_argument, 0, 'i'},
             {"verify",    no_argument,       0, 1050},
+            {"spare",     no_argument,       0, 1060},
+            {"raw",       no_argument,       0, 1060},
             {"force-dangerous-erase", no_argument, 0, 1002},
             {"verbose",   no_argument,       0, 'v'},
             {"help",      no_argument,       0, 'h'},
@@ -1478,6 +1481,7 @@ int main(int argc, char **argv) {
                     break;
                 case 'i': in_path = optarg; break;
                 case 1050: verify = true; break;
+                case 1060: raw_write = true; break;
                 case 1002: cfg.force_dangerous_erase = true; break;
                 case 'v': cfg.verbose = true; break;
                 case 'h': print_usage(argv[0]); return 0;
@@ -1487,6 +1491,11 @@ int main(int argc, char **argv) {
 
         if (!in_path) {
             fprintf(stderr, "[-] Error: Input file path is required (-i <file>)\n");
+            return 1;
+        }
+
+        if (raw_write && has_page) {
+            fprintf(stderr, "[-] Error: --raw streaming write does not support --page (omit --page for a multi-block raw image)\n");
             return 1;
         }
 
@@ -1523,9 +1532,14 @@ int main(int argc, char **argv) {
         }
 
         if (!has_page || file_sz > (long)ONENAND_PAGE_SIZE) {
-            /* Streaming / multi-block mode */
-            uint32_t blocks = (uint32_t)((file_sz + ONENAND_BLOCK_SIZE - 1) / ONENAND_BLOCK_SIZE);
-            uint32_t total_pages = (uint32_t)((file_sz + ONENAND_PAGE_SIZE - 1) / ONENAND_PAGE_SIZE);
+            /* Streaming / multi-block mode. With --raw the input is a
+             * main+spare image (2112 B/page, e.g. a slice of the raw NAND
+             * dump): the XSR2 spare metadata is preserved byte-for-byte,
+             * which a main-only restore loses (CODE then formats IFS). */
+            const uint32_t stride = raw_write ? ONENAND_RAW_PAGE_SIZE : ONENAND_PAGE_SIZE;
+            const uint32_t block_bytes = ONENAND_PAGES_PER_BLOCK * stride;
+            uint32_t blocks = (uint32_t)(((uint64_t)file_sz + block_bytes - 1) / block_bytes);
+            uint32_t total_pages = (uint32_t)(((uint64_t)file_sz + stride - 1) / stride);
 
             printf("[*] Multi-page write: %ld bytes -> %u block(s), %u page(s) starting from Block %u\n",
                    file_sz, blocks, total_pages, block);
@@ -1541,16 +1555,16 @@ int main(int argc, char **argv) {
                 return res;
             }
 
-            uint8_t block_buf[ONENAND_BLOCK_SIZE];
+            uint8_t block_buf[ONENAND_PAGES_PER_BLOCK * ONENAND_RAW_PAGE_SIZE];
             for (uint32_t p = 0; p < total_pages; ) {
                 uint32_t curr_blk = block + (p / ONENAND_PAGES_PER_BLOCK);
                 uint32_t start_pg = p % ONENAND_PAGES_PER_BLOCK;
                 uint32_t count = ONENAND_PAGES_PER_BLOCK - start_pg;
                 if (count > total_pages - p) count = total_pages - p;
 
-                memset(block_buf, 0xFF, (size_t)count * ONENAND_PAGE_SIZE);
+                memset(block_buf, 0xFF, (size_t)count * stride);
                 for (uint32_t i = 0; i < count; i++) {
-                    size_t n = fread(block_buf + (size_t)i * ONENAND_PAGE_SIZE, 1, ONENAND_PAGE_SIZE, f);
+                    size_t n = fread(block_buf + (size_t)i * stride, 1, stride, f);
                     if (n == 0 && ferror(f)) {
                         fprintf(stderr, "\n[-] File read error at page %u\n", p + i);
                         res = -1;
@@ -1559,7 +1573,9 @@ int main(int argc, char **argv) {
                 }
                 if (res != 0) break;
 
-                res = flasher_ofls_write_pages(session, curr_blk, start_pg, count, block_buf);
+                res = raw_write
+                    ? flasher_ofls_write_pages_raw(session, curr_blk, start_pg, count, block_buf)
+                    : flasher_ofls_write_pages(session, curr_blk, start_pg, count, block_buf);
                 if (res != 0) {
                     fprintf(stderr, "\n[-] Failed to write Block %u (%u pages, status %d)\n", curr_blk, count, res);
                     break;
@@ -1578,8 +1594,8 @@ int main(int argc, char **argv) {
                 if (verify) {
                     printf("[*] Verifying written pages against input file...\n");
                     rewind(f);
-                    uint8_t file_buf[ONENAND_BLOCK_SIZE];
-                    uint8_t read_buf[ONENAND_BLOCK_SIZE];
+                    uint8_t file_buf[ONENAND_PAGES_PER_BLOCK * ONENAND_RAW_PAGE_SIZE];
+                    uint8_t read_buf[ONENAND_PAGES_PER_BLOCK * ONENAND_RAW_PAGE_SIZE];
                     bool verify_ok = true;
 
                     for (uint32_t p = 0; p < total_pages; ) {
@@ -1588,11 +1604,13 @@ int main(int argc, char **argv) {
                         uint32_t count = ONENAND_PAGES_PER_BLOCK - start_pg;
                         if (count > total_pages - p) count = total_pages - p;
 
-                        memset(file_buf, 0xFF, (size_t)count * ONENAND_PAGE_SIZE);
-                        size_t n = fread(file_buf, 1, (size_t)count * ONENAND_PAGE_SIZE, f);
+                        memset(file_buf, 0xFF, (size_t)count * stride);
+                        size_t n = fread(file_buf, 1, (size_t)count * stride, f);
                         (void)n;
 
-                        int vr = flasher_ofls_read_pages(session, curr_blk, start_pg, count, read_buf, NULL);
+                        int vr = raw_write
+                            ? flasher_ofls_read_pages_raw(session, curr_blk, start_pg, count, read_buf, NULL)
+                            : flasher_ofls_read_pages(session, curr_blk, start_pg, count, read_buf, NULL);
                         if (vr != 0 && vr != 5) {
                             fprintf(stderr, "\n[-] Read error during verification at Block %u (status %d)\n",
                                     curr_blk, vr);
@@ -1601,10 +1619,10 @@ int main(int argc, char **argv) {
                             break;
                         }
 
-                        if (memcmp(file_buf, read_buf, (size_t)count * ONENAND_PAGE_SIZE) != 0) {
+                        if (memcmp(file_buf, read_buf, (size_t)count * stride) != 0) {
                             for (uint32_t i = 0; i < count; i++) {
-                                if (memcmp(file_buf + (size_t)i * ONENAND_PAGE_SIZE,
-                                           read_buf + (size_t)i * ONENAND_PAGE_SIZE, ONENAND_PAGE_SIZE) != 0) {
+                                if (memcmp(file_buf + (size_t)i * stride,
+                                           read_buf + (size_t)i * stride, stride) != 0) {
                                     fprintf(stderr, "\n[-] VERIFICATION MISMATCH at Block %u, Page %u!\n",
                                             curr_blk, start_pg + i);
                                     break;
