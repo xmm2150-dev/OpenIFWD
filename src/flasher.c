@@ -22,6 +22,7 @@
 /* Forward declarations for the unified Stage-1 bootstrap helper. */
 static int ofls_read_exact(transport_t *t, void *buf, size_t len, int timeout_ms);
 static int flasher_start_stage1(flasher_session_t *s);
+static int ofls4_hello_attempt(flasher_session_t *s, int timeout_ms, ofls4_hello_info_t *out_info);
 
 flasher_session_t *flasher_create(transport_t *transport, const flasher_config_t *cfg) {
     if (!transport || !cfg) return NULL;
@@ -207,6 +208,51 @@ int flasher_sync(flasher_session_t *s, int timeout_sec) {
     return 0;
 }
 
+/* Re-open the USB device after the agent fell back to a cold re-init (the
+ * device re-enumerates and the old libusb handle becomes invalid). The same
+ * transport object is reused so the caller's pointer stays valid. */
+static int flasher_reopen_usb(flasher_session_t *s) {
+    if (!s || !s->transport) return -1;
+    transport_close(s->transport);
+    if (transport_open(s->transport, NULL, 0) != 0) {
+        fprintf(stderr, "[-] Failed to re-open USB after re-enumeration\n");
+        return -1;
+    }
+    return 0;
+}
+
+/* The readiness beacon is a bare 16-byte RESP/status/version/PONG frame
+ * (bootstrap only, before any OFLS v4 session exists). */
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    uint32_t status;
+    uint32_t version;
+    uint32_t pong;
+} psi_beacon_t;
+
+static int flasher_wait_beacon(flasher_session_t *s, uint32_t *version_out, int timeout_ms) {
+    psi_beacon_t beacon;
+    int bn = ofls_read_exact(s->transport, &beacon, sizeof(beacon), timeout_ms);
+    if (bn == (int)sizeof(beacon) && beacon.magic == MAGIC_OFLS_RESP_BEACON &&
+        beacon.pong == MAGIC_OFLS_PONG && beacon.status == 0U) {
+        if (version_out) *version_out = beacon.version;
+        return 0;
+    }
+    return -1;
+}
+
+/* Last-resort probe: the one-shot beacon may have been lost (e.g. drained by
+ * the USB re-open), but the agent itself is already serving OFLS v4. */
+static int flasher_probe_agent(flasher_session_t *s) {
+    for (int attempt = 0; attempt < 20; attempt++) {
+        if (ofls4_hello_attempt(s, 500, NULL) == 0) {
+            return 0;
+        }
+        usleep(100000);
+    }
+    return -1;
+}
+
 /* ---------------------------------------------------------------------------
  * Unified Stage-1 bootstrap (open-source Open PSI only)
  *
@@ -223,20 +269,18 @@ int flasher_sync(flasher_session_t *s, int timeout_sec) {
  * ------------------------------------------------------------------------- */
 static int flasher_start_stage1(flasher_session_t *s) {
     if (!s || !s->transport) return -1;
-    if (g_active_ofls_session == s) return 0;
+    if (g_active_ofls_session == s && s->ofls_hello_done) return 0;
+
+    /* A fresh bootstrap always negotiates a new OFLS v4 session. */
+    s->ofls_session = 0U;
+    s->ofls_hello_done = false;
 
     /* 1. Quick probe: is the built-in Open PSI already running? */
-    ofls_cmd_t probe_cmd = {MAGIC_OFLS_CMD, OFLS_CMD_PING, 0, 0};
-    if (transport_write(s->transport, &probe_cmd, sizeof(probe_cmd)) == (int)sizeof(probe_cmd)) {
-        ofls_resp_t probe_resp;
-        int pr = ofls_read_exact(s->transport, &probe_resp, sizeof(probe_resp), 200);
-        if (pr == (int)sizeof(probe_resp) && probe_resp.magic == MAGIC_OFLS_RESP && probe_resp.status == 0) {
-            s->ofls_proto_version = probe_resp.bytes_done;
-            printf("[+] Open PSI is already active and responding on EP 0x83 (OFLS v%u)\n",
-                   s->ofls_proto_version);
-            g_active_ofls_session = s;
-            return 0;
-        }
+    if (ofls4_hello_attempt(s, 200, NULL) == 0) {
+        printf("[+] Open PSI is already active and responding on EP 0x83 (OFLS v%u)\n",
+               s->ofls_proto_version);
+        g_active_ofls_session = s;
+        return 0;
     }
 
     /* 2. Synchronize with the Boot ROM (AT/AT over USB bulk) */
@@ -284,18 +328,34 @@ static int flasher_start_stage1(flasher_session_t *s) {
     }
     usleep(50000);
 
-    /* 4. Wait for the open_psi_ram readiness beacon (RESP/PONG, OFLS v2) */
+    /* 4. Wait for the open_psi_ram readiness beacon, then negotiate the
+     * OFLS v4 session with HELLO (features, limits, session id). */
     printf("[*] Waiting for Open PSI readiness beacon on EP 0x83...\n");
-    ofls_resp_t beacon;
-    int bn = ofls_read_exact(s->transport, &beacon, sizeof(beacon), 5000);
-    if (bn == (int)sizeof(beacon) && beacon.magic == MAGIC_OFLS_RESP && beacon.crc32 == MAGIC_OFLS_PONG) {
-        s->ofls_proto_version = beacon.bytes_done;
-        printf("[+] Open PSI is ready! (OFLS v%u + RDMP server)\n", s->ofls_proto_version);
+    uint32_t beacon_version = 0U;
+    int beacon_ok = (flasher_wait_beacon(s, &beacon_version, 5000) == 0);
+    if (!beacon_ok) {
+        fprintf(stderr, "[!] No beacon on the current USB session; the agent may have done a cold re-init.\n");
+        if (flasher_reopen_usb(s) != 0) {
+            return -1;
+        }
+        printf("[*] USB re-opened; waiting for the beacon again...\n");
+        beacon_ok = (flasher_wait_beacon(s, &beacon_version, 8000) == 0);
+    }
+    if (beacon_ok && beacon_version == OFLS4_VERSION &&
+        flasher_ofls_hello(s, NULL) == 0) {
+        printf("[+] Open PSI is ready! (OFLS v%u, features 0x%08X)\n",
+               s->ofls_proto_version, s->ofls_features);
         g_active_ofls_session = s;
         return 0;
     }
-    fprintf(stderr, "[-] Did not receive a valid Open PSI beacon (read %d bytes)\n", bn);
-    return -1;
+    printf("[*] Beacon/HELLO handshake incomplete; probing the agent directly...\n");
+    if (flasher_probe_agent(s) != 0) {
+        fprintf(stderr, "[-] Open PSI agent did not respond (beacon version %u)\n", beacon_version);
+        return -1;
+    }
+    printf("[+] Open PSI agent responding after probe (OFLS v%u)\n", s->ofls_proto_version);
+    g_active_ofls_session = s;
+    return 0;
 }
 
 int flasher_dump_memory(flasher_session_t *s, uint32_t addr, uint32_t len, const char *out_path, uint32_t chunk_size) {
@@ -335,30 +395,10 @@ int flasher_dump_memory(flasher_session_t *s, uint32_t addr, uint32_t len, const
         uint32_t req_len = len - offset;
         if (req_len > chunk_size) req_len = chunk_size;
 
-        /* Build 16-byte command: MAGIC_CMD_READ (0x44414552), addr, req_len, checksum */
-        uint32_t cmd_buf[4];
-        cmd_buf[0] = 0x44414552; /* "READ" */
-        cmd_buf[1] = addr + offset;
-        cmd_buf[2] = req_len;
-        cmd_buf[3] = cmd_buf[0] ^ cmd_buf[1] ^ cmd_buf[2];
-
-        if (transport_write(s->transport, cmd_buf, 16) != 16) {
-            fprintf(stderr, "\n[-] Failed to send READ command at 0x%08X\n", addr + offset);
+        if (flasher_ofls_mem_read(s, addr + offset, rx_buf, req_len) != 0) {
+            fprintf(stderr, "\n[-] OFLS v4 MEM_READ failed at 0x%08X\n", addr + offset);
             fclose(fout);
             return -1;
-        }
-
-        /* Read req_len bytes from EP 0x83 */
-        uint32_t read_bytes = 0;
-        while (read_bytes < req_len) {
-            int n = transport_read(s->transport, rx_buf + read_bytes, req_len - read_bytes, 4000);
-            if (n <= 0) {
-                fprintf(stderr, "\n[-] Timeout reading data at 0x%08X (got %u / %u bytes)\n",
-                        addr + offset, read_bytes, req_len);
-                fclose(fout);
-                return -1;
-            }
-            read_bytes += (uint32_t)n;
         }
 
         if (fwrite(rx_buf, 1, req_len, fout) != req_len) {
@@ -458,28 +498,10 @@ int flasher_scan_memory(flasher_session_t *s, const flasher_scan_entry_t *entrie
             uint32_t req = len - offset;
             if (req > 2048) req = 2048;
 
-            uint32_t cmd_buf[4];
-            cmd_buf[0] = 0x44414552; /* "READ" */
-            cmd_buf[1] = addr + offset;
-            cmd_buf[2] = req;
-            cmd_buf[3] = cmd_buf[0] ^ cmd_buf[1] ^ cmd_buf[2];
-
-            if (transport_write(s->transport, cmd_buf, 16) != 16) {
-                fprintf(stderr, "\n[-] Failed to send READ at 0x%08X\n", addr + offset);
+            if (flasher_ofls_mem_read(s, addr + offset, rx_buf, req) != 0) {
+                fprintf(stderr, "\n[-] OFLS v4 MEM_READ failed at 0x%08X\n", addr + offset);
                 fclose(f);
                 return -1;
-            }
-
-            uint32_t got = 0;
-            while (got < req) {
-                int n = transport_read(s->transport, rx_buf + got, req - got, 5000);
-                if (n <= 0) {
-                    fprintf(stderr, "\n[-] Timeout at 0x%08X (got %u / %u bytes)\n",
-                            addr + offset, got, req);
-                    fclose(f);
-                    return -1;
-                }
-                got += (uint32_t)n;
             }
 
             for (uint32_t i = 0; i + 4 <= req; i += 4) {
@@ -541,27 +563,10 @@ int flasher_scan_pages(flasher_session_t *s, uint32_t start, uint32_t end,
         req &= ~3u;
         if (req == 0) req = 4;
 
-        uint32_t cmd[4];
-        cmd[0] = 0x44414552; /* READ */
-        cmd[1] = addr;
-        cmd[2] = req;
-        cmd[3] = cmd[0] ^ cmd[1] ^ cmd[2];
-
-        if (transport_write(s->transport, cmd, 16) != 16) {
-            fprintf(stderr, "\n[-] Failed to send READ at 0x%08X\n", addr);
+        if (flasher_ofls_mem_read(s, addr, rx, req) != 0) {
+            fprintf(stderr, "\n[-] OFLS v4 MEM_READ failed at 0x%08X\n", addr);
             fclose(f);
             return -1;
-        }
-
-        uint32_t got = 0;
-        while (got < req) {
-            int n = transport_read(s->transport, rx + got, req - got, 5000);
-            if (n <= 0) {
-                fprintf(stderr, "\n[-] Timeout at 0x%08X (got %u / %u)\n", addr, got, req);
-                fclose(f);
-                return -1;
-            }
-            got += (uint32_t)n;
         }
 
         uint32_t w[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
@@ -624,7 +629,12 @@ int flasher_dump_nand(flasher_session_t *s, uint32_t start_block, uint32_t block
         return -1;
     }
 
-    uint8_t page_buf[2048];
+    uint8_t *block_buf = (uint8_t *)malloc(ONENAND_BLOCK_SIZE);
+    if (!block_buf) {
+        fprintf(stderr, "[-] Out of memory allocating dump block buffer\n");
+        fclose(fout);
+        return -1;
+    }
     uint32_t pages_done = 0;
 
     struct timespec start_time;
@@ -632,53 +642,32 @@ int flasher_dump_nand(flasher_session_t *s, uint32_t start_block, uint32_t block
 
     for (uint32_t b = 0; b < block_count; b++) {
         uint32_t block = start_block + b;
+        uint32_t offset = block * ONENAND_BLOCK_SIZE;
 
-        for (uint32_t page = 0; page < 64; page++) {
-            /* Build 16-byte command: MAGIC_CMD_NAND_READ (0x444E414E), block, page (0..63), checksum */
-            uint32_t cmd_buf[4];
-            cmd_buf[0] = 0x444E414E; /* "NAND" */
-            cmd_buf[1] = block;
-            cmd_buf[2] = page; /* Pass page number 0..63 */
-            cmd_buf[3] = cmd_buf[0] ^ cmd_buf[1] ^ cmd_buf[2];
-
-            if (transport_write(s->transport, cmd_buf, 16) != 16) {
-                fprintf(stderr, "\n[-] Failed to send NAND READ command (block %u, page %u)\n", block, page);
-                fclose(fout);
-                return -1;
-            }
-
-            /* Read 2048 bytes from EP 0x83 */
-            uint32_t read_bytes = 0;
-            while (read_bytes < 2048) {
-                int n = transport_read(s->transport, page_buf + read_bytes, 2048 - read_bytes, 4000);
-                if (n <= 0) {
-                    fprintf(stderr, "\n[-] Timeout reading NAND page (block %u, page %u, got %u / 2048 bytes)\n",
-                            block, page, read_bytes);
-                    fclose(fout);
-                    return -1;
-                }
-                read_bytes += (uint32_t)n;
-            }
-
-            if (fwrite(page_buf, 1, 2048, fout) != 2048) {
-                fprintf(stderr, "\n[-] Failed to write page to output file\n");
-                fclose(fout);
-                return -1;
-            }
-
-            pages_done++;
-
-            struct timespec now;
-            clock_gettime(CLOCK_MONOTONIC, &now);
-            double elapsed = (now.tv_sec - start_time.tv_sec) + (now.tv_nsec - start_time.tv_nsec) / 1e9;
-            double speed_kb = (elapsed > 0.05) ? (((pages_done * 2048.0) / 1024.0) / elapsed) : 0.0;
-            int pct = (int)((pages_done * 100ULL) / total_pages);
-            printf("\r[*] NAND Dump Progress: %3d%% (Block %4u/%4u, Page %2u/64, %u KB, %.1f KB/s)   ",
-                   pct, block, start_block + block_count - 1, page, (pages_done * 2048) / 1024, speed_kb);
-            fflush(stdout);
+        if (flasher_ofls_read_at(s, offset, block_buf, ONENAND_BLOCK_SIZE, false) != 0) {
+            fprintf(stderr, "\n[-] OFLS v4 NAND_READ_AT failed (block %u)\n", block);
+            free(block_buf);
+            fclose(fout);
+            return -1;
         }
-    }
+        if (fwrite(block_buf, 1, ONENAND_BLOCK_SIZE, fout) != ONENAND_BLOCK_SIZE) {
+            fprintf(stderr, "\n[-] Failed to write block %u\n", block);
+            free(block_buf);
+            fclose(fout);
+            return -1;
+        }
+        pages_done += 64;
 
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        double elapsed = (now.tv_sec - start_time.tv_sec) + (now.tv_nsec - start_time.tv_nsec) / 1e9;
+        double speed_kb = (elapsed > 0.05) ? (((pages_done * 2048.0) / 1024.0) / elapsed) : 0.0;
+        int pct = (int)((pages_done * 100ULL) / total_pages);
+        printf("\r[*] NAND Dump Progress: %3d%% (Block %4u/%4u, %u KB, %.1f KB/s)   ",
+               pct, block, start_block + block_count - 1, (pages_done * 2048) / 1024, speed_kb);
+        fflush(stdout);
+    }
+    free(block_buf);
     fclose(fout);
 
     struct timespec end_time;
@@ -725,28 +714,10 @@ int flasher_dump_otp(flasher_session_t *s, uint32_t page_start, uint32_t page_co
     for (uint32_t p = 0; p < page_count; p++) {
         uint32_t page = page_start + p;
 
-        uint32_t cmd_buf[4];
-        cmd_buf[0] = MAGIC_CMD_OTP_READ;
-        cmd_buf[1] = page;
-        cmd_buf[2] = 0;
-        cmd_buf[3] = cmd_buf[0] ^ cmd_buf[1] ^ cmd_buf[2];
-
-        if (transport_write(s->transport, cmd_buf, 16) != 16) {
-            fprintf(stderr, "\n[-] Failed to send OTP READ command (page %u)\n", page);
+        if (flasher_ofls_otp_read(s, page, page_buf) != 0) {
+            fprintf(stderr, "\n[-] OFLS v4 OTP_READ failed (page %u)\n", page);
             fclose(fout);
             return -1;
-        }
-
-        uint32_t read_bytes = 0;
-        while (read_bytes < 2048) {
-            int n = transport_read(s->transport, page_buf + read_bytes, 2048 - read_bytes, 4000);
-            if (n <= 0) {
-                fprintf(stderr, "\n[-] Timeout reading OTP page %u (got %u / 2048 bytes)\n",
-                        page, read_bytes);
-                fclose(fout);
-                return -1;
-            }
-            read_bytes += (uint32_t)n;
         }
 
         bool blank = true;
@@ -836,7 +807,6 @@ int flasher_dump_nand_raw(flasher_session_t *s, uint32_t start_block, uint32_t b
     uint32_t ecc_warn = 0;
     uint32_t crc_err = 0;
     uint32_t read_err = 0;
-    bool old_agent_warned = false;
 
     struct timespec start_time;
     clock_gettime(CLOCK_MONOTONIC, &start_time);
@@ -845,7 +815,7 @@ int flasher_dump_nand_raw(flasher_session_t *s, uint32_t start_block, uint32_t b
         uint32_t block = start_block + b;
         memset(page_status, 0, sizeof(page_status));
 
-        if (s->ofls_proto_version >= 2U) {
+        {
             int rc = flasher_ofls_read_pages_raw(s, block, 0, ONENAND_PAGES_PER_BLOCK,
                                                  block_raw, page_status);
             if (rc != 0 && rc != -6) {
@@ -878,70 +848,6 @@ int flasher_dump_nand_raw(flasher_session_t *s, uint32_t start_block, uint32_t b
                 }
             }
             pages_done += ONENAND_PAGES_PER_BLOCK;
-        } else {
-            for (uint32_t page = 0; page < ONENAND_PAGES_PER_BLOCK; page++) {
-                uint8_t *p_main = block_raw + (size_t)page * ONENAND_RAW_PAGE_SIZE;
-                uint8_t *p_spare = p_main + ONENAND_PAGE_SIZE;
-                uint32_t status = 0;
-                bool spare_unverified = false;
-                int rc = flasher_ofls_read_page_raw_ex(s, block, page, p_main, p_spare,
-                                                       &status, &spare_unverified);
-
-                if (rc == 0 || rc == -6) {
-                    if (fwrite(p_main, 1, ONENAND_RAW_PAGE_SIZE, fout) != ONENAND_RAW_PAGE_SIZE) {
-                        fprintf(stderr, "\n[-] Failed to write raw page (block %u, page %u)\n", block, page);
-                        free(block_raw);
-                        fclose(fout);
-                        if (ferr) fclose(ferr);
-                        return -1;
-                    }
-
-                    if (status == 5) {
-                        ecc_warn++;
-                        if (ferr) fprintf(ferr, "%u %u 0x%08X %d\n", block, page, status, rc);
-                    }
-                    if (rc == -6) {
-                        crc_err++;
-                        if (ferr) fprintf(ferr, "%u %u 0x%08X %d\n", block, page, status, rc);
-                    }
-                    if (spare_unverified && !old_agent_warned) {
-                        fprintf(stderr, "[!] Warning: agent returned a main-area-only CRC; "
-                                        "spare/OOB integrity is not verified. Reset the device "
-                                        "to load the updated agent.\n");
-                        if (ferr) fprintf(ferr, "# warning: spare CRC not verified (old agent)\n");
-                        old_agent_warned = true;
-                    }
-                } else {
-                    memset(p_main, 0xFF, ONENAND_RAW_PAGE_SIZE);
-                    if (fwrite(p_main, 1, ONENAND_RAW_PAGE_SIZE, fout) != ONENAND_RAW_PAGE_SIZE) {
-                        fprintf(stderr, "\n[-] Failed to write placeholder page (block %u, page %u)\n", block, page);
-                        free(block_raw);
-                        fclose(fout);
-                        if (ferr) fclose(ferr);
-                        return -1;
-                    }
-
-                    read_err++;
-                    if (ferr) fprintf(ferr, "%u %u 0x%08X %d\n", block, page, status, rc);
-
-                    bool fatal = (rc == -1 || rc == -2 || rc == -4 || rc == -5);
-                    if (rc == -3 && (status == 7 || status == 0xFFFFFFFFU)) {
-                        fatal = true;
-                    }
-                    if (fatal) {
-                        fprintf(stderr, "\n[-] Fatal raw-read error (rc=%d, status=0x%08X) "
-                                        "at block %u page %u; aborting.\n", rc, status, block, page);
-                        if (ferr) fprintf(ferr, "# aborted at block %u page %u rc=%d status=0x%08X\n",
-                                          block, page, rc, status);
-                        free(block_raw);
-                        fclose(fout);
-                        if (ferr) fclose(ferr);
-                        return -1;
-                    }
-                }
-
-                pages_done++;
-            }
         }
 
         struct timespec now;
@@ -1019,30 +925,10 @@ int flasher_dump_bootrom(flasher_session_t *s, const char *out_path) {
     for (uint32_t i = 0; i < num_chunks; i++) {
         uint32_t addr = bootrom_base + i * chunk_size;
 
-        /* Build 16-byte command: MAGIC_CMD_DUMP_BOOTROM (0x42524F4D; on the wire this is "MORB", i.e. reversed "BROM"), addr, length, checksum */
-        uint32_t cmd_buf[4];
-        cmd_buf[0] = MAGIC_CMD_DUMP_BOOTROM;
-        cmd_buf[1] = addr;
-        cmd_buf[2] = chunk_size;
-        cmd_buf[3] = cmd_buf[0] ^ cmd_buf[1] ^ cmd_buf[2];
-
-        if (transport_write(s->transport, cmd_buf, 16) != 16) {
-            fprintf(stderr, "\n[-] Failed to send BROM command at address 0x%08X\n", addr);
+        if (flasher_ofls_mem_read(s, addr, rx_buf, chunk_size) != 0) {
+            fprintf(stderr, "\n[-] OFLS v4 MEM_READ (Boot ROM) failed at 0x%08X\n", addr);
             fclose(fout);
             return -1;
-        }
-
-        /* Read 2048 bytes from EP 0x83 */
-        uint32_t read_bytes = 0;
-        while (read_bytes < chunk_size) {
-            int n = transport_read(s->transport, rx_buf + read_bytes, chunk_size - read_bytes, 4000);
-            if (n <= 0) {
-                fprintf(stderr, "\n[-] Timeout reading Boot ROM at address 0x%08X (got %u / %u bytes)\n",
-                        addr, read_bytes, chunk_size);
-                fclose(fout);
-                return -1;
-            }
-            read_bytes += (uint32_t)n;
         }
 
         if (fwrite(rx_buf, 1, chunk_size, fout) != chunk_size) {
@@ -1165,88 +1051,253 @@ static int ofls_read_exact(transport_t *t, void *buf, size_t len, int timeout_ms
     return (int)got;
 }
 
-int flasher_ofls_ram_write(flasher_session_t *s, uint32_t sdram_addr, const uint8_t *data, size_t len) {
-    if (!s || !s->transport || !data || len == 0 || len > (16U * 1024U * 1024U)) return -1;
-    if (flasher_ensure_open_psi(s) != 0) return -1;
+/* ============================================================================
+ * Open Flasher (OFLS v4) Native Protocol Implementation
+ *
+ * 32-byte CRC32-covered frames, HELLO session negotiation, sequence numbers
+ * with same-seq retries (the agent caches destructive replies, so a lost
+ * response can be safely re-asked), sliced jobs for erase, streaming *_AT
+ * transfers, VERIFY_PAGES, sparse batches and GET_STATS. The legacy v2 and
+ * RDMP wire formats are intentionally unsupported (see agent.h / ofls4.c).
+ * ============================================================================ */
 
-    ofls_cmd_t cmd = {MAGIC_OFLS_CMD, OFLS_CMD_RAM_WRITE, sdram_addr, (uint32_t)len};
-    if (transport_write(s->transport, &cmd, sizeof(cmd)) != (int)sizeof(cmd)) {
-        fprintf(stderr, "[-] Failed to send OFLS RAM_WRITE command\n");
-        return -1;
+static uint32_t ofls4_next_seq(flasher_session_t *s) {
+    s->ofls_seq++;
+    if (s->ofls_seq == 0U) {
+        s->ofls_seq = 1U;
     }
-
-    if (transport_write(s->transport, data, len) != (int)len) {
-        fprintf(stderr, "[-] Failed to stream %zu bytes to SDRAM 0x%08X\n", len, (unsigned int)sdram_addr);
-        return -1;
-    }
-
-    ofls_resp_t resp;
-    if (ofls_read_exact(s->transport, &resp, sizeof(resp), 10000) != (int)sizeof(resp) ||
-        resp.magic != MAGIC_OFLS_RESP) {
-        fprintf(stderr, "[-] Timeout/invalid response from OFLS RAM_WRITE\n");
-        return -1;
-    }
-
-    uint32_t expected_crc = ofls_crc32(data, len);
-    if (resp.status != 0 || resp.bytes_done != (uint32_t)len || resp.crc32 != expected_crc) {
-        fprintf(stderr, "[-] OFLS RAM_WRITE verify failed (status=%u, bytes=%u/%zu, crc=0x%08X vs 0x%08X)\n",
-                resp.status, resp.bytes_done, len, resp.crc32, expected_crc);
-        return -1;
-    }
-    return 0;
+    return s->ofls_seq;
 }
 
-int flasher_ofls_ram_exec(flasher_session_t *s, uint32_t entry_addr) {
-    if (!s || !s->transport) return -1;
-    if (flasher_ensure_open_psi(s) != 0) return -1;
-
-    ofls_cmd_t cmd = {MAGIC_OFLS_CMD, OFLS_CMD_RAM_EXEC, entry_addr, 0};
-    if (transport_write(s->transport, &cmd, sizeof(cmd)) != (int)sizeof(cmd)) {
-        fprintf(stderr, "[-] Failed to send OFLS RAM_EXEC command\n");
-        return -1;
-    }
-
-    ofls_resp_t resp;
-    if (ofls_read_exact(s->transport, &resp, sizeof(resp), 3000) != (int)sizeof(resp) ||
-        resp.magic != MAGIC_OFLS_RESP || resp.status != 0) {
-        fprintf(stderr, "[-] OFLS RAM_EXEC rejected or timed out\n");
-        return -1;
-    }
-    g_active_ofls_session = NULL;
-    return 0;
+static void ofls4_fill_cmd(ofls4_cmd_t *cmd, uint16_t cmd_id, uint16_t flags,
+                           uint32_t seq, uint32_t session, uint32_t addr,
+                           uint32_t arg0, uint32_t arg1) {
+    memset(cmd, 0, sizeof(*cmd));
+    cmd->magic = OFLS4_MAGIC_CMD;
+    cmd->cmd = cmd_id;
+    cmd->flags = flags;
+    cmd->seq = seq;
+    cmd->session = session;
+    cmd->addr = addr;
+    cmd->arg0 = arg0;
+    cmd->arg1 = arg1;
+    cmd->hdr_crc = ofls_crc32(cmd, OFLS4_HDR_SIZE - 4U);
 }
 
-static int ofls_send_cmd(flasher_session_t *s, uint32_t cmd_id, uint32_t addr, uint32_t length, ofls_resp_t *out_resp, int timeout_ms) {
-    if (!s || !s->transport) return -1;
-
-    ofls_cmd_t cmd;
-    cmd.magic  = MAGIC_OFLS_CMD;
-    cmd.cmd    = cmd_id;
-    cmd.addr   = addr;
-    cmd.length = length;
-
-    if (transport_write(s->transport, &cmd, sizeof(cmd)) != (int)sizeof(cmd)) {
-        fprintf(stderr, "[-] Failed to write OFLS command 0x%02X on EP 0x02\n", cmd_id);
-        return -1;
-    }
-
-    ofls_resp_t resp;
+/* Read and validate one 32-byte response. expect_session == 0 accepts any
+ * session (HELLO before assignment). Returns 0 or a negative transport code. */
+static int ofls4_read_resp(flasher_session_t *s, uint32_t expect_seq,
+                           uint32_t expect_session, int timeout_ms, ofls4_resp_t *out) {
+    ofls4_resp_t resp;
     int r = ofls_read_exact(s->transport, &resp, sizeof(resp), timeout_ms);
     if (r != (int)sizeof(resp)) {
-        fprintf(stderr, "[-] Incomplete OFLS response (got %d bytes, expected %zu)\n", r, sizeof(resp));
         return -2;
     }
-
-    if (resp.magic != MAGIC_OFLS_RESP) {
-        fprintf(stderr, "[-] Invalid OFLS response magic: 0x%08X (expected 0x%08X)\n", resp.magic, MAGIC_OFLS_RESP);
+    if (resp.magic != OFLS4_MAGIC_RESP) {
         return -3;
     }
-
-    if (out_resp) {
-        *out_resp = resp;
+    if (ofls_crc32(&resp, OFLS4_HDR_SIZE - 4U) != resp.hdr_crc) {
+        return -3;
     }
-
+    if (resp.seq != expect_seq) {
+        return -3;
+    }
+    if (expect_session != 0U && resp.session != expect_session) {
+        return -3;
+    }
+    if (out) {
+        *out = resp;
+    }
     return 0;
+}
+
+/* One HELLO attempt. On success the session fields are populated. */
+static int ofls4_hello_attempt(flasher_session_t *s, int timeout_ms, ofls4_hello_info_t *out_info) {
+    if (!s || !s->transport) return -1;
+    if (!s->ofls_hello_done) {
+        s->ofls_session = 0U;
+    }
+    uint32_t seq = ofls4_next_seq(s);
+    ofls4_cmd_t cmd;
+    ofls4_fill_cmd(&cmd, OFLS4_CMD_HELLO, 0U, seq, s->ofls_session, 0U, 0U, 0U);
+    if (transport_write(s->transport, &cmd, sizeof(cmd)) != (int)sizeof(cmd)) {
+        return -1;
+    }
+    ofls4_resp_t resp;
+    int rc = ofls4_read_resp(s, seq, 0U, timeout_ms, &resp);
+    if (rc != 0) {
+        return rc;
+    }
+    if (resp.status != OFLS4_OK || resp.session == 0U || resp.bytes_done != sizeof(ofls4_hello_info_t)) {
+        return -4;
+    }
+    ofls4_hello_info_t info;
+    if (ofls_read_exact(s->transport, &info, sizeof(info), timeout_ms) != (int)sizeof(info)) {
+        return -5;
+    }
+    if (info.version != OFLS4_VERSION || info.session_id != resp.session ||
+        info.features != resp.payload_crc) {
+        return -6;
+    }
+    s->ofls_proto_version = info.version;
+    s->ofls_features = info.features;
+    s->ofls_max_batch_pages = info.max_batch_pages ? info.max_batch_pages : 64U;
+    s->ofls_max_payload = info.max_payload ? info.max_payload : 131072U;
+    s->ofls_session = resp.session;
+    s->ofls_hello_done = true;
+    if (out_info) {
+        *out_info = info;
+    }
+    return 0;
+}
+
+int flasher_ofls_hello(flasher_session_t *s, ofls4_hello_info_t *out_info) {
+    if (!s || !s->transport) return -1;
+    int rc = -1;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        rc = ofls4_hello_attempt(s, 2000, out_info);
+        if (rc == 0) {
+            return 0;
+        }
+    }
+    s->ofls_hello_done = false;
+    return -1;
+}
+
+/* Header-only transaction (commands without an outgoing payload). Retries
+ * with the same seq on transport/protocol failure: every mutating command
+ * is idempotent on the agent, so re-asking is safe. A SESSION error triggers
+ * one re-HELLO and a retry under the new session. */
+static int ofls4_transact(flasher_session_t *s, uint16_t cmd_id, uint16_t flags,
+                          uint32_t addr, uint32_t arg0, uint32_t arg1,
+                          int timeout_ms, bool allow_retry, ofls4_resp_t *out_resp) {
+    if (!s || !s->transport) return -1;
+    if (!s->ofls_hello_done && flasher_ofls_hello(s, NULL) != 0) {
+        return -1;
+    }
+    uint32_t seq = ofls4_next_seq(s);
+    ofls4_cmd_t cmd;
+    ofls4_fill_cmd(&cmd, cmd_id, flags, seq, s->ofls_session, addr, arg0, arg1);
+
+    int attempts = allow_retry ? 3 : 1;
+    int rehelloed = 0;
+    int last = -2;
+    for (int attempt = 0; attempt < attempts; attempt++) {
+        if (transport_write(s->transport, &cmd, sizeof(cmd)) != (int)sizeof(cmd)) {
+            return -1;
+        }
+        ofls4_resp_t resp;
+        int rc = ofls4_read_resp(s, seq, cmd.session, timeout_ms, &resp);
+        if (rc == 0 && resp.status == OFLS4_ERR_SESSION && !rehelloed &&
+            cmd_id != OFLS4_CMD_HELLO) {
+            rehelloed = 1;
+            if (flasher_ofls_hello(s, NULL) == 0) {
+                cmd.session = s->ofls_session;
+                cmd.hdr_crc = ofls_crc32(&cmd, OFLS4_HDR_SIZE - 4U);
+                continue;
+            }
+            return -7;
+        }
+        if (rc == 0) {
+            if (out_resp) {
+                *out_resp = resp;
+            }
+            return 0;
+        }
+        last = rc;
+    }
+    return last;
+}
+
+/* Transaction with an outgoing payload (single transport_write). Same-seq
+ * retries are safe: the agent answers destructive duplicates from cache. */
+static int ofls4_transact_out(flasher_session_t *s, uint16_t cmd_id, uint16_t flags,
+                              uint32_t addr, uint32_t arg0, uint32_t arg1,
+                              const uint8_t *payload, size_t payload_len,
+                              int timeout_ms, ofls4_resp_t *out_resp) {
+    if (!s || !s->transport || !payload) return -1;
+    if (!s->ofls_hello_done && flasher_ofls_hello(s, NULL) != 0) {
+        return -1;
+    }
+    uint32_t seq = ofls4_next_seq(s);
+    ofls4_cmd_t cmd;
+    ofls4_fill_cmd(&cmd, cmd_id, flags, seq, s->ofls_session, addr, arg0, arg1);
+
+    int rehelloed = 0;
+    int last = -2;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (transport_write(s->transport, &cmd, sizeof(cmd)) != (int)sizeof(cmd)) {
+            return -1;
+        }
+        if (payload_len > 0 &&
+            transport_write(s->transport, payload, payload_len) != (int)payload_len) {
+            return -1;
+        }
+        ofls4_resp_t resp;
+        int rc = ofls4_read_resp(s, seq, cmd.session, timeout_ms, &resp);
+        if (rc == 0 && resp.status == OFLS4_ERR_SESSION && !rehelloed) {
+            rehelloed = 1;
+            if (flasher_ofls_hello(s, NULL) == 0) {
+                cmd.session = s->ofls_session;
+                cmd.hdr_crc = ofls_crc32(&cmd, OFLS4_HDR_SIZE - 4U);
+                continue;
+            }
+            return -7;
+        }
+        if (rc == 0) {
+            if (out_resp) {
+                *out_resp = resp;
+            }
+            return 0;
+        }
+        last = rc;
+    }
+    return last;
+}
+
+/* Transaction whose response is followed by a payload of expect_bytes
+ * (+ extra_bytes trailer, e.g. the 64-byte batch status array). The whole
+ * payload extent is CRC-checked against resp.payload_crc and re-asked with
+ * the same seq on mismatch. Returns 0 on success, -3 when the agent sent
+ * no payload (bytes_done mismatch), -4 on a device error status (resp_out
+ * is set so callers can inspect it), -6 on persistent CRC mismatch. */
+static int ofls4_transact_in(flasher_session_t *s, uint16_t cmd_id, uint16_t flags,
+                             uint32_t addr, uint32_t arg0, uint32_t arg1,
+                             uint8_t *buf, uint32_t expect_bytes, uint32_t extra_bytes,
+                             bool accept_io, int timeout_ms, ofls4_resp_t *resp_out) {
+    uint32_t total = expect_bytes + extra_bytes;
+    int last = -2;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        ofls4_resp_t resp;
+        int rc = ofls4_transact(s, cmd_id, flags, addr, arg0, arg1, timeout_ms, true, &resp);
+        if (resp_out) {
+            *resp_out = resp;
+        }
+        if (rc != 0) {
+            last = rc;
+            continue;
+        }
+        if (resp.bytes_done != expect_bytes) {
+            return -3;
+        }
+        if (resp.status != OFLS4_OK && resp.status != OFLS4_ERR_ECC &&
+            !(accept_io && resp.status == OFLS4_ERR_IO)) {
+            return -4;
+        }
+        if (total > 0U) {
+            int pr = ofls_read_exact(s->transport, buf, total, timeout_ms);
+            if (pr != (int)total) {
+                last = -5;
+                continue;
+            }
+            if (ofls_crc32(buf, total) != resp.payload_crc) {
+                last = -6;
+                continue;
+            }
+        }
+        return 0;
+    }
+    return last;
 }
 
 int flasher_ensure_open_psi(flasher_session_t *s) {
@@ -1254,27 +1305,27 @@ int flasher_ensure_open_psi(flasher_session_t *s) {
 }
 
 int flasher_ofls_ping(flasher_session_t *s) {
+    if (!s || !s->transport) return -1;
     if (flasher_ensure_open_psi(s) != 0) return -1;
 
-    printf("[*] Probing Open Flasher PING...\n");
-    ofls_resp_t resp;
-    int r = ofls_send_cmd(s, OFLS_CMD_PING, 0, 0, &resp, 2000);
-    if (r == 0 && resp.status == 0 && resp.crc32 == MAGIC_OFLS_PONG) {
-        printf("[+] PONG received! Protocol version: %u\n", resp.bytes_done);
-        return 0;
+    ofls4_hello_info_t info;
+    if (flasher_ofls_hello(s, &info) != 0) {
+        fprintf(stderr, "[-] OFLS v4 HELLO/PING failed\n");
+        return -1;
     }
-
-    fprintf(stderr, "[-] OFLS Ping failed (err: %d, status: 0x%08X)\n", r, resp.status);
-    return -1;
+    printf("[+] PONG received! Protocol version: %u, features: 0x%08X, session: 0x%08X\n",
+           info.version, info.features, info.session_id);
+    return 0;
 }
 
 int flasher_ofls_id(flasher_session_t *s, uint16_t *out_mfr, uint16_t *out_dev) {
+    if (!s || !s->transport) return -1;
     if (flasher_ensure_open_psi(s) != 0) return -1;
 
     printf("[*] Querying OneNAND Flash ID...\n");
-    ofls_resp_t resp;
-    int r = ofls_send_cmd(s, OFLS_CMD_FLASH_ID, 0, 0, &resp, 2000);
-    if (r == 0 && resp.status == 0) {
+    ofls4_resp_t resp;
+    int r = ofls4_transact(s, OFLS4_CMD_FLASH_ID, 0U, 0U, 0U, 0U, 2000, true, &resp);
+    if (r == 0 && resp.status == OFLS4_OK) {
         uint16_t mfr = (uint16_t)((resp.bytes_done >> 16) & 0xFFFF);
         uint16_t dev = (uint16_t)(resp.bytes_done & 0xFFFF);
         if (out_mfr) *out_mfr = mfr;
@@ -1283,7 +1334,6 @@ int flasher_ofls_id(flasher_session_t *s, uint16_t *out_mfr, uint16_t *out_dev) 
         printf("[+] Samsung OneNAND Flash Detected!\n");
         printf("    Manufacturer ID: 0x%04X (Samsung: %s)\n", mfr, (mfr == 0x00EC) ? "YES" : "NO");
         printf("    Device ID:       0x%04X\n", dev);
-        /* Live GT-S5222 reports 0x0030; some older notes said 0x0055. */
         if (dev == 0x0030 || dev == 0x0055) {
             printf("    Chip Model:      Samsung KFM1G16Q2C (1Gb / 128MB OneNAND)\n");
         }
@@ -1294,10 +1344,37 @@ int flasher_ofls_id(flasher_session_t *s, uint16_t *out_mfr, uint16_t *out_dev) 
     return -1;
 }
 
+/* --- Jobs: sliced erase ------------------------------------------------ */
+
+static int ofls4_read_job_info(flasher_session_t *s, uint32_t *words8) {
+    return (ofls_read_exact(s->transport, words8, 32, 5000) == 32) ? 0 : -2;
+}
+
+static void ofls4_print_erase_diag(const uint32_t diag[2], uint32_t status) {
+    uint16_t ctrl_stat = (uint16_t)((diag[0] >> 16) & 0xFFFF);
+    uint16_t wp_stat = (uint16_t)(diag[0] & 0xFFFF);
+    uint16_t int_stat = (uint16_t)(diag[1] & 0xFFFF);
+
+    fprintf(stderr, "\n[-] ====================================================================\n");
+    fprintf(stderr, "[-] OFLS v4 Erase FAILED (status code 0x%08X)\n", status);
+    fprintf(stderr, "[-] OneNAND Hardware Diagnostics:\n");
+    fprintf(stderr, "[-]   CTRL_STATUS (0x1E480): 0x%04X\n", ctrl_stat);
+    if (ctrl_stat & 0x0400) fprintf(stderr, "[-]     -> Bit 10: Erase/Program Hardware Error\n");
+    if (ctrl_stat & 0x0100) fprintf(stderr, "[-]     -> Bit  8: Locked Block Access Violation\n");
+    if (ctrl_stat & 0x8000) fprintf(stderr, "[-]     -> Bit 15: Operation still Ongoing\n");
+    fprintf(stderr, "[-]   WP_STATUS   (0x1E49C): 0x%04X\n", wp_stat);
+    fprintf(stderr, "[-]     -> Bit 2 (US)  = %u (%s)\n", (wp_stat >> 2) & 1, (wp_stat & 4) ? "Unlocked" : "NOT Unlocked");
+    fprintf(stderr, "[-]     -> Bit 1 (LS)  = %u (%s)\n", (wp_stat >> 1) & 1, (wp_stat & 2) ? "LOCKED" : "Not Locked");
+    fprintf(stderr, "[-]     -> Bit 0 (LTS) = %u (%s)\n", wp_stat & 1, (wp_stat & 1) ? "LOCKED-TIGHT (Hardware WP/Reset Required)" : "Not Locked-Tight");
+    fprintf(stderr, "[-]   INT_STATUS  (0x1E482): 0x%04X\n", int_stat);
+    fprintf(stderr, "[-]     -> Bit 15 (INT_MASTER) = %u\n", (int_stat >> 15) & 1);
+    fprintf(stderr, "[-]     -> Bit  5 (INT_ERASE)  = %u\n", (int_stat >> 5) & 1);
+    fprintf(stderr, "[-] ====================================================================\n\n");
+}
+
 int flasher_ofls_erase(flasher_session_t *s, uint32_t block, uint32_t count) {
     if (count == 0) count = 1;
 
-    /* NVRAM & Metadata Protection Check: allow Block 995 if count == 1 */
     bool range_protected = false;
     if (block == ONENAND_BOOT_FLAG_BLOCK && count == 1) {
         range_protected = false;
@@ -1314,47 +1391,167 @@ int flasher_ofls_erase(flasher_session_t *s, uint32_t block, uint32_t count) {
         }
     }
 
+    if (!s || !s->transport) return -1;
     if (flasher_ensure_open_psi(s) != 0) return -1;
 
-    printf("[*] Erasing %u OneNAND block(s) starting from block %u...\n", count, block);
-    ofls_resp_t resp;
-    int r = ofls_send_cmd(s, OFLS_CMD_BLOCK_ERASE, block, count, &resp, 10000);
-    if (r == 0 && resp.status == 0) {
-        printf("[+] Successfully erased %u block(s)!\n", resp.bytes_done);
-        return 0;
+    printf("[*] Erasing %u OneNAND block(s) starting from block %u (job-sliced)...\n", count, block);
+
+    uint32_t done_total = 0U;
+    int restarts = 0;
+    while (done_total < count) {
+        uint32_t job_id = 0U;
+        ofls4_resp_t resp;
+        int r = ofls4_transact(s, OFLS4_CMD_JOB_START, 0U, block + done_total,
+                               OFLS4_JOB_ERASE, count - done_total, 10000, true, &resp);
+        if (r != 0) {
+            fprintf(stderr, "[-] OFLS JOB_START transport failed (err %d)\n", r);
+            return -1;
+        }
+        if (resp.status == OFLS4_ERR_BUSY) {
+            /* A stale job from an interrupted earlier operation: cancel it
+             * and retry the start once. */
+            ofls4_resp_t cancel_resp;
+            int cr = ofls4_transact(s, OFLS4_CMD_JOB_CANCEL, 0U, 0U, resp.payload_crc, 0U,
+                                    5000, true, &cancel_resp);
+            uint32_t discard[8];
+            if (cr == 0 && cancel_resp.status == OFLS4_OK) {
+                (void)ofls4_read_job_info(s, discard);
+                continue;
+            }
+            fprintf(stderr, "[-] Agent reports a busy job that cannot be cancelled\n");
+            return -1;
+        }
+        if (resp.status == OFLS4_ERR_NVRAM) {
+            fprintf(stderr, "[-] Agent rejected erase: protected NVRAM calibration area!\n");
+            return -EPERM;
+        }
+        if (resp.status != OFLS4_OK) {
+            fprintf(stderr, "[-] OFLS JOB_START failed (status 0x%08X)\n", resp.status);
+            return -1;
+        }
+        job_id = resp.payload_crc;
+        uint32_t job_info[8];
+        if (ofls4_read_job_info(s, job_info) != 0) {
+            fprintf(stderr, "[-] Failed reading JOB_START info payload\n");
+            return -1;
+        }
+
+        int lost_job = 0;
+        uint32_t seg_done_prev = 0U;
+        while (!(resp.flags & OFLS4_RESP_DONE)) {
+            r = ofls4_transact(s, OFLS4_CMD_JOB_CONTINUE, 0U, 0U, job_id, 0U,
+                               20000, true, &resp);
+            if (r != 0) {
+                fprintf(stderr, "[-] OFLS JOB_CONTINUE transport failed (err %d)\n", r);
+                return -1;
+            }
+            uint32_t diag[2] = {0U, 0U};
+            if (resp.status == OFLS4_OK || resp.status == OFLS4_ERR_ERASE ||
+                resp.status == OFLS4_ERR_NVRAM || resp.status == OFLS4_ERR_SEQ_CONFLICT) {
+                if (ofls_read_exact(s->transport, diag, sizeof(diag), 5000) != (int)sizeof(diag)) {
+                    fprintf(stderr, "[-] Failed reading erase diagnostic payload\n");
+                    return -1;
+                }
+            }
+            /* resp.bytes_done is this job segment's done count; the job
+             * was started at block+done_total, so translate to absolute. */
+            done_total += resp.bytes_done - seg_done_prev;
+            seg_done_prev = resp.bytes_done;
+            if (resp.status == OFLS4_ERR_NOT_FOUND) {
+                /* Session was renegotiated and the job is gone: the slice
+                 * did not execute, restart for the remaining range. */
+                lost_job = 1;
+                break;
+            }
+            if (resp.status == OFLS4_ERR_NVRAM) {
+                fprintf(stderr, "[-] Agent rejected erase slice: protected NVRAM calibration area!\n");
+                return -EPERM;
+            }
+            if (resp.status == OFLS4_ERR_ERASE) {
+                ofls4_print_erase_diag(diag, resp.status);
+                return -1;
+            }
+            if (resp.status != OFLS4_OK) {
+                fprintf(stderr, "[-] OFLS erase job failed (status 0x%08X)\n", resp.status);
+                return -1;
+            }
+        }
+        if (lost_job) {
+            if (++restarts > 2) {
+                fprintf(stderr, "[-] Erase job lost repeatedly; aborting\n");
+                return -1;
+            }
+            continue;
+        }
     }
 
-    if (resp.status == IFWD_ERR_NVRAM_PROTECTED) {
-        fprintf(stderr, "[-] Agent rejected erase: Block is in protected NVRAM calibration area!\n");
-        return -EPERM;
-    }
-
-    uint16_t ctrl_stat = (uint16_t)((resp.bytes_done >> 16) & 0xFFFF);
-    uint16_t wp_stat   = (uint16_t)(resp.bytes_done & 0xFFFF);
-    uint16_t int_stat  = (uint16_t)(resp.crc32 & 0xFFFF);
-
-    fprintf(stderr, "\n[-] ====================================================================\n");
-    fprintf(stderr, "[-] OFLS Block Erase FAILED (status code 0x%08X)\n", resp.status);
-    fprintf(stderr, "[-] OneNAND Hardware Diagnostics:\n");
-    fprintf(stderr, "[-]   CTRL_STATUS (0x1E480): 0x%04X\n", ctrl_stat);
-    if (ctrl_stat & 0x0400) fprintf(stderr, "[-]     -> Bit 10: Erase/Program Hardware Error\n");
-    if (ctrl_stat & 0x0100) fprintf(stderr, "[-]     -> Bit  8: Locked Block Access Violation\n");
-    if (ctrl_stat & 0x8000) fprintf(stderr, "[-]     -> Bit 15: Operation still Ongoing\n");
-    fprintf(stderr, "[-]   WP_STATUS   (0x1E49C): 0x%04X\n", wp_stat);
-    fprintf(stderr, "[-]     -> Bit 2 (US)  = %u (%s)\n", (wp_stat >> 2) & 1, (wp_stat & 4) ? "Unlocked" : "NOT Unlocked");
-    fprintf(stderr, "[-]     -> Bit 1 (LS)  = %u (%s)\n", (wp_stat >> 1) & 1, (wp_stat & 2) ? "LOCKED" : "Not Locked");
-    fprintf(stderr, "[-]     -> Bit 0 (LTS) = %u (%s)\n", wp_stat & 1, (wp_stat & 1) ? "LOCKED-TIGHT (Hardware WP/Reset Required)" : "Not Locked-Tight");
-    fprintf(stderr, "[-]   INT_STATUS  (0x1E482): 0x%04X\n", int_stat);
-    fprintf(stderr, "[-]     -> Bit 15 (INT_MASTER) = %u\n", (int_stat >> 15) & 1);
-    fprintf(stderr, "[-]     -> Bit  5 (INT_ERASE)  = %u\n", (int_stat >> 5) & 1);
-    fprintf(stderr, "[-] ====================================================================\n\n");
-    return -1;
+    printf("[+] Successfully erased %u block(s)!\n", count);
+    return 0;
 }
+
+/* --- RAM load/exec ------------------------------------------------------ */
+
+int flasher_ofls_ram_write(flasher_session_t *s, uint32_t sdram_addr, const uint8_t *data, size_t len) {
+    if (!s || !s->transport || !data || len == 0 || len > (64U * 1024U * 1024U)) return -1;
+    if (flasher_ensure_open_psi(s) != 0) return -1;
+
+    size_t cap = 131072U;
+    if (s->ofls_max_payload && (size_t)s->ofls_max_payload < cap) {
+        cap = s->ofls_max_payload;
+    }
+    if (cap > 65536U) {
+        cap = 65536U;
+    }
+    size_t off = 0;
+    while (off < len) {
+        size_t chunk = len - off;
+        if (chunk > cap) chunk = cap;
+        uint8_t *tx = (uint8_t *)malloc(chunk + 4U);
+        if (!tx) return -1;
+        memcpy(tx, data + off, chunk);
+        uint32_t crc = ofls_crc32(tx, chunk);
+        tx[chunk + 0] = (uint8_t)(crc & 0xFFU);
+        tx[chunk + 1] = (uint8_t)((crc >> 8) & 0xFFU);
+        tx[chunk + 2] = (uint8_t)((crc >> 16) & 0xFFU);
+        tx[chunk + 3] = (uint8_t)((crc >> 24) & 0xFFU);
+
+        ofls4_resp_t resp;
+        int r = ofls4_transact_out(s, OFLS4_CMD_RAM_WRITE, 0U, sdram_addr + (uint32_t)off,
+                                   0U, (uint32_t)chunk, tx, chunk + 4U, 10000, &resp);
+        free(tx);
+        if (r != 0 || resp.status != OFLS4_OK || resp.bytes_done != (uint32_t)chunk ||
+            resp.payload_crc != crc) {
+            fprintf(stderr, "[-] OFLS v4 RAM_WRITE failed at +0x%08X (err %d, status %u)\n",
+                    (unsigned)off, r, resp.status);
+            return -1;
+        }
+        off += chunk;
+    }
+    return 0;
+}
+
+int flasher_ofls_ram_exec(flasher_session_t *s, uint32_t entry_addr) {
+    if (!s || !s->transport) return -1;
+    if (flasher_ensure_open_psi(s) != 0) return -1;
+
+    ofls4_resp_t resp;
+    int r = ofls4_transact(s, OFLS4_CMD_RAM_EXEC, 0U, entry_addr, 0U, 0U, 3000, false, &resp);
+    /* The agent disconnects USB and jumps away; the session is over either way. */
+    g_active_ofls_session = NULL;
+    s->ofls_hello_done = false;
+    s->ofls_session = 0U;
+    if (r != 0 || resp.status != OFLS4_OK) {
+        fprintf(stderr, "[-] OFLS v4 RAM_EXEC rejected or timed out (err %d status %u)\n", r, resp.status);
+        return -1;
+    }
+    return 0;
+}
+
+/* --- Single pages ------------------------------------------------------- */
 
 int flasher_ofls_write_page(flasher_session_t *s, uint32_t block, uint32_t page, const uint8_t *data, size_t len) {
     if (!data || len == 0) return -1;
 
-    /* NVRAM & Metadata Protection Check */
     if (ONENAND_IS_PROTECTED_BLOCK(block)) {
         if (!s || !s->config.force_dangerous_erase) {
             fprintf(stderr, "[-] ERROR: Block %u is in protected calibration/metadata area (978..1023)!\n", block);
@@ -1363,50 +1560,38 @@ int flasher_ofls_write_page(flasher_session_t *s, uint32_t block, uint32_t page,
         }
     }
 
+    if (!s || !s->transport) return -1;
     if (flasher_ensure_open_psi(s) != 0) return -1;
 
-    uint8_t page_buf[2048];
+    uint8_t tx[2048 + 4];
     if (len >= 2048) {
-        memcpy(page_buf, data, 2048);
+        memcpy(tx, data, 2048);
     } else {
-        memcpy(page_buf, data, len);
-        memset(page_buf + len, 0xFF, 2048 - len);
+        memcpy(tx, data, len);
+        memset(tx + len, 0xFF, 2048 - len);
     }
+    uint32_t crc = ofls_crc32(tx, 2048);
+    tx[2048 + 0] = (uint8_t)(crc & 0xFFU);
+    tx[2048 + 1] = (uint8_t)((crc >> 8) & 0xFFU);
+    tx[2048 + 2] = (uint8_t)((crc >> 16) & 0xFFU);
+    tx[2048 + 3] = (uint8_t)((crc >> 24) & 0xFFU);
 
-    uint32_t expected_crc = ofls_crc32(page_buf, 2048);
-
-    /* 1. Send CMD_PAGE_WRITE */
-    ofls_cmd_t cmd = {MAGIC_OFLS_CMD, OFLS_CMD_PAGE_WRITE, block, page};
-    if (transport_write(s->transport, &cmd, sizeof(cmd)) != (int)sizeof(cmd)) {
-        fprintf(stderr, "[-] Failed to write OFLS Page Write command\n");
+    ofls4_resp_t resp;
+    int r = ofls4_transact_out(s, OFLS4_CMD_PAGE_WRITE, 0U, block, page, 2048U,
+                               tx, sizeof(tx), 5000, &resp);
+    if (r != 0) {
+        fprintf(stderr, "[-] OFLS Page Write transport failed (err %d)\n", r);
         return -1;
     }
-
-    /* 2. Stream 2048-byte page payload */
-    if (transport_write(s->transport, page_buf, 2048) != 2048) {
-        fprintf(stderr, "[-] Failed to stream 2048-byte page data\n");
-        return -1;
-    }
-
-    /* 3. Read response */
-    ofls_resp_t resp;
-    int r = transport_read(s->transport, &resp, sizeof(resp), 5000);
-    if (r != (int)sizeof(resp) || resp.magic != MAGIC_OFLS_RESP) {
-        fprintf(stderr, "[-] Failed reading OFLS Page Write response\n");
-        return -2;
-    }
-
-    if (resp.status == IFWD_ERR_NVRAM_PROTECTED) {
+    if (resp.status == OFLS4_ERR_NVRAM) {
         fprintf(stderr, "[-] Agent rejected write: Block %u is in protected NVRAM calibration area!\n", block);
         return -EPERM;
     }
-
-    if (resp.status == 0 && resp.crc32 == expected_crc) {
+    if (resp.status == OFLS4_OK && resp.bytes_done == 2048U && resp.payload_crc == crc) {
         return 0;
     }
-
     fprintf(stderr, "[-] OFLS Page Write failed: status=0x%08X, CRC: 0x%08X (expected: 0x%08X)\n",
-            resp.status, resp.crc32, expected_crc);
+            resp.status, resp.payload_crc, crc);
     return -3;
 }
 
@@ -1419,90 +1604,60 @@ static int flasher_ofls_write_page_raw(flasher_session_t *s, uint32_t block, uin
         return -EPERM;
     }
 
+    if (!s || !s->transport) return -1;
     if (flasher_ensure_open_psi(s) != 0) return -1;
 
-    uint8_t raw_buf[ONENAND_RAW_PAGE_SIZE];
-    memcpy(raw_buf, main_2048, ONENAND_PAGE_SIZE);
-    memcpy(raw_buf + ONENAND_PAGE_SIZE, spare_64, ONENAND_SPARE_SIZE);
-    uint32_t expected_crc = ofls_crc32(raw_buf, ONENAND_RAW_PAGE_SIZE);
+    uint8_t tx[ONENAND_RAW_PAGE_SIZE + 4];
+    memcpy(tx, main_2048, ONENAND_PAGE_SIZE);
+    memcpy(tx + ONENAND_PAGE_SIZE, spare_64, ONENAND_SPARE_SIZE);
+    uint32_t crc = ofls_crc32(tx, ONENAND_RAW_PAGE_SIZE);
+    tx[ONENAND_RAW_PAGE_SIZE + 0] = (uint8_t)(crc & 0xFFU);
+    tx[ONENAND_RAW_PAGE_SIZE + 1] = (uint8_t)((crc >> 8) & 0xFFU);
+    tx[ONENAND_RAW_PAGE_SIZE + 2] = (uint8_t)((crc >> 16) & 0xFFU);
+    tx[ONENAND_RAW_PAGE_SIZE + 3] = (uint8_t)((crc >> 24) & 0xFFU);
 
-    ofls_cmd_t cmd = {MAGIC_OFLS_CMD, OFLS_CMD_PAGE_WRITE_RAW, block, page};
-    if (transport_write(s->transport, &cmd, sizeof(cmd)) != (int)sizeof(cmd)) {
-        fprintf(stderr, "[-] Failed to write OFLS Page Write Raw command\n");
+    ofls4_resp_t resp;
+    int r = ofls4_transact_out(s, OFLS4_CMD_PAGE_WRITE_RAW, 0U, block, page,
+                               ONENAND_RAW_PAGE_SIZE, tx, sizeof(tx), 5000, &resp);
+    if (r != 0) {
+        fprintf(stderr, "[-] OFLS Page Write Raw transport failed (err %d)\n", r);
         return -1;
     }
-
-    if (transport_write(s->transport, raw_buf, ONENAND_RAW_PAGE_SIZE) != ONENAND_RAW_PAGE_SIZE) {
-        fprintf(stderr, "[-] Failed to stream 2112-byte raw page data\n");
-        return -1;
-    }
-
-    ofls_resp_t resp;
-    int r = transport_read(s->transport, &resp, sizeof(resp), 5000);
-    if (r != (int)sizeof(resp) || resp.magic != MAGIC_OFLS_RESP) {
-        fprintf(stderr, "[-] Failed reading OFLS Page Write Raw response\n");
-        return -2;
-    }
-
-    if (resp.status == IFWD_ERR_NVRAM_PROTECTED) {
+    if (resp.status == OFLS4_ERR_NVRAM) {
         fprintf(stderr, "[-] Agent rejected raw write: Block %u is protected!\n", block);
         return -EPERM;
     }
-
-    if (resp.status == 0 && resp.crc32 == expected_crc) {
+    if (resp.status == OFLS4_OK && resp.bytes_done == ONENAND_RAW_PAGE_SIZE &&
+        resp.payload_crc == crc) {
         return 0;
     }
-
     fprintf(stderr, "[-] OFLS Page Write Raw failed (blk=%u pg=%u): status=0x%08X, CRC=0x%08X (exp 0x%08X)\n",
-            block, page, resp.status, resp.crc32, expected_crc);
+            block, page, resp.status, resp.payload_crc, crc);
     return -3;
 }
 
 int flasher_ofls_read_page(flasher_session_t *s, uint32_t block, uint32_t page, uint8_t *out_data, size_t len) {
     if (!out_data || len == 0) return -1;
-
+    if (!s || !s->transport) return -1;
     if (flasher_ensure_open_psi(s) != 0) return -1;
 
-    ofls_cmd_t cmd = {MAGIC_OFLS_CMD, OFLS_CMD_PAGE_READ, block, page};
-    if (transport_write(s->transport, &cmd, sizeof(cmd)) != (int)sizeof(cmd)) {
-        fprintf(stderr, "[-] Failed to write OFLS Page Read command\n");
+    uint8_t page_buf[2048];
+    ofls4_resp_t resp;
+    int rc = ofls4_transact_in(s, OFLS4_CMD_PAGE_READ, 0U, block, page, 0U,
+                               page_buf, 2048U, 0U, false, 5000, &resp);
+    if (rc != 0) {
+        if (rc == -4) {
+            fprintf(stderr, "[-] OFLS Page Read reported error: status=0x%08X\n", resp.status);
+            return -3;
+        }
+        fprintf(stderr, "[-] OFLS Page Read failed (rc=%d)\n", rc);
         return -1;
     }
-
-    /* 1. Read response header */
-    ofls_resp_t resp;
-    int r = transport_read(s->transport, &resp, sizeof(resp), 5000);
-    if (r != (int)sizeof(resp) || resp.magic != MAGIC_OFLS_RESP) {
-        fprintf(stderr, "[-] Failed reading OFLS Page Read response header\n");
-        return -2;
-    }
-
-    if (resp.status != 0 && resp.status != 5) { /* 5 indicates ECC warning */
-        fprintf(stderr, "[-] OFLS Page Read reported error: status=0x%08X\n", resp.status);
-        return -3;
-    }
-
-    /* 2. Read 2048-byte page payload */
-    uint8_t page_buf[2048];
-    int pr = transport_read(s->transport, page_buf, 2048, 5000);
-    if (pr != 2048) {
-        fprintf(stderr, "[-] Incomplete page payload received (got %d bytes, expected 2048)\n", pr);
-        return -4;
-    }
-
-    uint32_t calc_crc = ofls_crc32(page_buf, 2048);
-    if (calc_crc != resp.crc32) {
-        fprintf(stderr, "[!] Warning: CRC32 mismatch on page read (agent: 0x%08X, host: 0x%08X)\n",
-                resp.crc32, calc_crc);
-    }
-
     size_t copy_sz = (len < 2048) ? len : 2048;
     memcpy(out_data, page_buf, copy_sz);
-
-    if (resp.status == 5) {
+    if (resp.status == OFLS4_ERR_ECC) {
         printf("[!] Notice: ECC warning flagged by OneNAND controller for Block %u, Page %u\n", block, page);
     }
-
     return 0;
 }
 
@@ -1512,99 +1667,47 @@ int flasher_ofls_read_page_raw_ex(flasher_session_t *s, uint32_t block, uint32_t
     if (!s || !s->transport) return -1;
     if (out_status) *out_status = 0;
     if (out_spare_unverified) *out_spare_unverified = false;
+    if (flasher_ensure_open_psi(s) != 0) return -1;
 
-    ofls_cmd_t cmd = {MAGIC_OFLS_CMD, OFLS_CMD_PAGE_READ_RAW, block, page};
-    if (transport_write(s->transport, &cmd, sizeof(cmd)) != (int)sizeof(cmd)) {
-        fprintf(stderr, "[-] Failed to write OFLS Page Read Raw command\n");
+    uint8_t raw[ONENAND_RAW_PAGE_SIZE];
+    ofls4_resp_t resp;
+    int rc = ofls4_transact_in(s, OFLS4_CMD_PAGE_READ_RAW, 0U, block, page, 0U,
+                               raw, ONENAND_RAW_PAGE_SIZE, 0U, false, 5000, &resp);
+    if (out_status) *out_status = resp.status;
+    if (rc != 0) {
+        if (rc == -4) {
+            fprintf(stderr, "[-] OFLS Page Read Raw reported error: status=0x%08X (block %u, page %u)\n",
+                    resp.status, block, page);
+            return -3;
+        }
+        fprintf(stderr, "[-] OFLS Page Read Raw failed (rc=%d, block %u, page %u)\n", rc, block, page);
         return -1;
     }
-
-    /* 1. Read response header */
-    ofls_resp_t resp;
-    int r = transport_read(s->transport, &resp, sizeof(resp), 5000);
-    if (r != (int)sizeof(resp) || resp.magic != MAGIC_OFLS_RESP) {
-        fprintf(stderr, "[-] Failed reading OFLS Page Read Raw response header\n");
-        return -2;
-    }
-
-    if (out_status) *out_status = resp.status;
-
-    if (resp.status != 0 && resp.status != 5) {
-        fprintf(stderr, "[-] OFLS Page Read Raw reported error: status=0x%08X (block %u, page %u)\n",
-                resp.status, block, page);
-        return -3;
-    }
-
-    if (resp.bytes_done != ONENAND_RAW_PAGE_SIZE) {
-        fprintf(stderr, "[-] OFLS Page Read Raw returned unexpected size %u (expected %u)\n",
-                resp.bytes_done, ONENAND_RAW_PAGE_SIZE);
-        return -3;
-    }
-
-    /* 2. Read 2048-byte page data payload */
-    uint8_t page_buf[ONENAND_PAGE_SIZE];
-    int pr = transport_read(s->transport, page_buf, ONENAND_PAGE_SIZE, 5000);
-    if (pr != (int)ONENAND_PAGE_SIZE) {
-        fprintf(stderr, "[-] Incomplete page payload received (got %d bytes, expected %u)\n",
-                pr, ONENAND_PAGE_SIZE);
-        return -4;
-    }
-
-    /* 3. Read 64-byte spare area payload */
-    uint8_t spare_buf[ONENAND_SPARE_SIZE];
-    int sr = transport_read(s->transport, spare_buf, ONENAND_SPARE_SIZE, 5000);
-    if (sr != (int)ONENAND_SPARE_SIZE) {
-        fprintf(stderr, "[-] Incomplete spare payload received (got %d bytes, expected %u)\n",
-                sr, ONENAND_SPARE_SIZE);
-        return -5;
-    }
-
     if (out_data) {
-        memcpy(out_data, page_buf, ONENAND_PAGE_SIZE);
+        memcpy(out_data, raw, ONENAND_PAGE_SIZE);
     }
     if (out_spare) {
-        memcpy(out_spare, spare_buf, ONENAND_SPARE_SIZE);
+        memcpy(out_spare, raw + ONENAND_PAGE_SIZE, ONENAND_SPARE_SIZE);
     }
-
-    /* CRC check.
-     * New agent: CRC covers 2048 main + 64 spare (2112 bytes).
-     * Old agent: CRC covered the main area only (2048 bytes); accept it but
-     * report that the spare area was not integrity-checked. */
-    uint8_t raw[ONENAND_RAW_PAGE_SIZE];
-    memcpy(raw, page_buf, ONENAND_PAGE_SIZE);
-    memcpy(raw + ONENAND_PAGE_SIZE, spare_buf, ONENAND_SPARE_SIZE);
-
-    uint32_t crc_raw  = ofls_crc32(raw, ONENAND_RAW_PAGE_SIZE);
-    uint32_t crc_main = ofls_crc32(raw, ONENAND_PAGE_SIZE);
-
-    if (resp.crc32 == crc_raw) {
-        return 0;
-    }
-    if (resp.crc32 == crc_main) {
-        if (out_spare_unverified) *out_spare_unverified = true;
-        return 0;
-    }
-
-    fprintf(stderr, "[-] CRC32 mismatch on raw page read (block %u, page %u): "
-                    "agent=0x%08X raw=0x%08X main=0x%08X\n",
-            block, page, resp.crc32, crc_raw, crc_main);
-    return -6;
+    return 0;
 }
 
 int flasher_ofls_read_page_raw(flasher_session_t *s, uint32_t block, uint32_t page,
                                uint8_t *out_data, uint8_t *out_spare) {
-    bool spare_unverified = false;
-    int rc = flasher_ofls_read_page_raw_ex(s, block, page, out_data, out_spare,
-                                           NULL, &spare_unverified);
-    if (rc == 0 && spare_unverified) {
-        fprintf(stderr, "[!] Warning: agent returned a main-area-only CRC; "
-                        "spare/OOB integrity was not verified (old agent?)\n");
-    }
-    return rc;
+    return flasher_ofls_read_page_raw_ex(s, block, page, out_data, out_spare, NULL, NULL);
+}
+
+/* --- Batched pages ------------------------------------------------------ */
+
+static void ofls4_write_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+    p[2] = (uint8_t)((v >> 16) & 0xFFU);
+    p[3] = (uint8_t)((v >> 24) & 0xFFU);
 }
 
 static int ofls_write_pages_impl(flasher_session_t *s, uint32_t block, uint32_t start_page,
-                                 uint32_t page_count, const uint8_t *data, bool raw) {
+                                 uint32_t page_count, const uint8_t *data, bool raw, bool sparse) {
     if (!s || !s->transport || !data || page_count == 0 ||
         page_count > ONENAND_PAGES_PER_BLOCK ||
         start_page > (ONENAND_PAGES_PER_BLOCK - page_count)) {
@@ -1622,70 +1725,92 @@ static int ofls_write_pages_impl(flasher_session_t *s, uint32_t block, uint32_t 
     if (flasher_ensure_open_psi(s) != 0) return -1;
 
     size_t stride = raw ? ONENAND_RAW_PAGE_SIZE : ONENAND_PAGE_SIZE;
-    if (s->ofls_proto_version < 2U) {
-        for (uint32_t i = 0; i < page_count; i++) {
-            const uint8_t *p = data + (size_t)i * stride;
-            int rc = raw
-                ? flasher_ofls_write_page_raw(s, block, start_page + i, p, p + ONENAND_PAGE_SIZE)
-                : flasher_ofls_write_page(s, block, start_page + i, p, ONENAND_PAGE_SIZE);
-            if (rc != 0) return rc;
+    if (sparse) {
+        /* Bitmap of pages that actually get programmed; an all-0xFF page is
+         * skipped. Only legitimate on a freshly erased target (the caller
+         * guarantees that), which is how the flash paths use it. */
+        uint64_t bitmap = 0U;
+        uint32_t present = 0U;
+        for (uint32_t i = 0U; i < page_count; i++) {
+            const uint8_t *pg = data + (size_t)i * stride;
+            bool all_ff = true;
+            for (size_t k = 0; k < stride; k++) {
+                if (pg[k] != 0xFFU) { all_ff = false; break; }
+            }
+            if (!all_ff) {
+                bitmap |= (1ULL << i);
+                present++;
+            }
         }
-        return 0;
+        size_t data_bytes = (size_t)present * stride;
+        size_t tx_len = 8U + data_bytes + 4U;
+        uint8_t *tx = (uint8_t *)malloc(tx_len);
+        if (!tx) return -1;
+        ofls4_write_le32(tx, (uint32_t)(bitmap & 0xFFFFFFFFU));
+        ofls4_write_le32(tx + 4, (uint32_t)(bitmap >> 32));
+        size_t off = 8U;
+        for (uint32_t i = 0U; i < page_count; i++) {
+            if ((bitmap & (1ULL << i)) == 0U) continue;
+            memcpy(tx + off, data + (size_t)i * stride, stride);
+            off += stride;
+        }
+        uint32_t expected_crc = ofls_crc32(tx, 8U + data_bytes);
+        ofls4_write_le32(tx + 8U + data_bytes, expected_crc);
+
+        ofls4_resp_t resp;
+        int r = ofls4_transact_out(s, OFLS4_CMD_PAGES_WRITE_SPARSE,
+                                   raw ? OFLS4_FLAG_RAW : 0U, block, start_page, page_count,
+                                   tx, tx_len, 15000, &resp);
+        free(tx);
+        if (r != 0) {
+            fprintf(stderr, "[-] OFLS Sparse Batch Write transport failed (err %d)\n", r);
+            return -1;
+        }
+        if (resp.status == OFLS4_ERR_NVRAM) {
+            fprintf(stderr, "[-] Agent rejected sparse write: Block %u is protected!\n", block);
+            return -EPERM;
+        }
+        if (resp.status == OFLS4_OK && resp.bytes_done == (uint32_t)data_bytes &&
+            resp.payload_crc == expected_crc) {
+            return 0;
+        }
+        fprintf(stderr, "[-] OFLS Sparse Batch Write failed (blk=%u pg=%u+%u): status=0x%08X\n",
+                block, start_page, page_count, resp.status);
+        return -3;
     }
 
     size_t payload_bytes = (size_t)page_count * stride;
     uint8_t *tx_buf = (uint8_t *)malloc(payload_bytes + 4U);
     if (!tx_buf) return -1;
-
     memcpy(tx_buf, data, payload_bytes);
     uint32_t expected_crc = ofls_crc32(tx_buf, payload_bytes);
-    tx_buf[payload_bytes + 0] = (uint8_t)(expected_crc & 0xFFU);
-    tx_buf[payload_bytes + 1] = (uint8_t)((expected_crc >> 8) & 0xFFU);
-    tx_buf[payload_bytes + 2] = (uint8_t)((expected_crc >> 16) & 0xFFU);
-    tx_buf[payload_bytes + 3] = (uint8_t)((expected_crc >> 24) & 0xFFU);
+    ofls4_write_le32(tx_buf + payload_bytes, expected_crc);
 
-    uint32_t packed_len = ((start_page & 0xFFFFU) << 16) | (page_count & 0xFFFFU);
-    ofls_cmd_t cmd = {MAGIC_OFLS_CMD, raw ? OFLS_CMD_PAGES_WRITE_RAW : OFLS_CMD_PAGES_WRITE,
-                      block, packed_len};
-
-    if (transport_write(s->transport, &cmd, sizeof(cmd)) != (int)sizeof(cmd)) {
-        fprintf(stderr, "[-] Failed to write OFLS Batch Write command\n");
-        free(tx_buf);
-        return -1;
-    }
-
-    if (transport_write(s->transport, tx_buf, payload_bytes + 4U) != (int)(payload_bytes + 4U)) {
-        fprintf(stderr, "[-] Failed to stream %zu-byte batch write payload\n", payload_bytes);
-        free(tx_buf);
-        return -1;
-    }
+    ofls4_resp_t resp;
+    int r = ofls4_transact_out(s, raw ? OFLS4_CMD_PAGES_WRITE_RAW : OFLS4_CMD_PAGES_WRITE,
+                               0U, block, start_page, page_count,
+                               tx_buf, payload_bytes + 4U, 15000, &resp);
     free(tx_buf);
-
-    ofls_resp_t resp;
-    int r = ofls_read_exact(s->transport, &resp, sizeof(resp), 15000);
-    if (r != (int)sizeof(resp) || resp.magic != MAGIC_OFLS_RESP) {
-        fprintf(stderr, "[-] Failed reading OFLS Batch Write response\n");
-        return -2;
+    if (r != 0) {
+        fprintf(stderr, "[-] OFLS Batch Write transport failed (err %d)\n", r);
+        return -1;
     }
-
-    if (resp.status == IFWD_ERR_NVRAM_PROTECTED) {
+    if (resp.status == OFLS4_ERR_NVRAM) {
         fprintf(stderr, "[-] Agent rejected batch write: Block %u is protected!\n", block);
         return -EPERM;
     }
-
-    if (resp.status == 8U) {
-        fprintf(stderr, "[-] OFLS Batch Write aborted before flash program: USB CRC mismatch "
+    if (resp.status == OFLS4_ERR_CRC) {
+        fprintf(stderr, "[-] OFLS Batch Write aborted before flash program: payload CRC mismatch "
                         "(blk=%u, agent CRC=0x%08X, exp=0x%08X)\n",
-                block, resp.crc32, expected_crc);
+                block, resp.payload_crc, expected_crc);
         return -3;
     }
-
-    if (resp.status == 0U && resp.bytes_done == payload_bytes && resp.crc32 == expected_crc) {
+    if (resp.status == OFLS4_OK && resp.bytes_done == payload_bytes &&
+        resp.payload_crc == expected_crc) {
         return 0;
     }
-
     fprintf(stderr, "[-] OFLS Batch Write failed (blk=%u pg=%u+%u): status=0x%08X, bytes=%u, CRC=0x%08X (exp 0x%08X)\n",
-            block, start_page, page_count, resp.status, resp.bytes_done, resp.crc32, expected_crc);
+            block, start_page, page_count, resp.status, resp.bytes_done, resp.payload_crc, expected_crc);
     return -3;
 }
 
@@ -1701,98 +1826,54 @@ static int ofls_read_pages_impl(flasher_session_t *s, uint32_t block, uint32_t s
     if (flasher_ensure_open_psi(s) != 0) return -1;
 
     size_t stride = raw ? ONENAND_RAW_PAGE_SIZE : ONENAND_PAGE_SIZE;
-    if (s->ofls_proto_version < 2U) {
-        int worst_rc = 0;
-        for (uint32_t i = 0; i < page_count; i++) {
-            uint8_t *dst = out_data + (size_t)i * stride;
-            if (raw) {
-                uint32_t st = 0;
-                bool unverified = false;
-                int rc = flasher_ofls_read_page_raw_ex(s, block, start_page + i, dst,
-                                                       dst + ONENAND_PAGE_SIZE, &st, &unverified);
-                if (rc == 0 || rc == -6) {
-                    if (out_page_status) out_page_status[i] = (uint8_t)(st & 0xFFU);
-                    if (rc == -6) worst_rc = -6;
-                } else {
-                    memset(dst, 0xFF, stride);
-                    if (out_page_status) out_page_status[i] = st ? (uint8_t)(st & 0xFFU) : 6U;
-                    if (!out_page_status || (rc == -3 && (st == 7U || st == 0xFFFFFFFFU)) ||
-                        rc == -1 || rc == -2 || rc == -4 || rc == -5) {
-                        return rc;
-                    }
-                }
-            } else {
-                int rc = flasher_ofls_read_page(s, block, start_page + i, dst, ONENAND_PAGE_SIZE);
-                if (out_page_status) out_page_status[i] = (rc == 0) ? 0U : 6U;
-                if (rc != 0) return rc;
-            }
-        }
-        return worst_rc;
-    }
-
     size_t payload_bytes = (size_t)page_count * stride;
-    size_t xfer_bytes    = payload_bytes + ONENAND_PAGES_PER_BLOCK;
-    uint32_t packed_len  = ((start_page & 0xFFFFU) << 16) | (page_count & 0xFFFFU);
-    ofls_cmd_t cmd       = {MAGIC_OFLS_CMD, raw ? OFLS_CMD_PAGES_READ_RAW : OFLS_CMD_PAGES_READ,
-                            block, packed_len};
-
-    if (transport_write(s->transport, &cmd, sizeof(cmd)) != (int)sizeof(cmd)) {
-        fprintf(stderr, "[-] Failed to write OFLS Batch Read command\n");
-        return -1;
-    }
-
-    ofls_resp_t resp;
-    int r = ofls_read_exact(s->transport, &resp, sizeof(resp), 10000);
-    if (r != (int)sizeof(resp) || resp.magic != MAGIC_OFLS_RESP) {
-        fprintf(stderr, "[-] Failed reading OFLS Batch Read response header\n");
-        return -2;
-    }
-
-    if (resp.bytes_done != payload_bytes) {
-        fprintf(stderr, "[-] OFLS Batch Read error (blk=%u pg=%u+%u): status=0x%08X, bytes=%u (exp %zu)\n",
-                block, start_page, page_count, resp.status, resp.bytes_done, payload_bytes);
-        return -3;
-    }
-
-    uint8_t *rx_buf = (uint8_t *)malloc(xfer_bytes);
+    uint8_t *rx_buf = (uint8_t *)malloc(payload_bytes + ONENAND_PAGES_PER_BLOCK);
     if (!rx_buf) return -1;
 
-    int pr = ofls_read_exact(s->transport, rx_buf, xfer_bytes, 15000);
-    if (pr != (int)xfer_bytes) {
-        fprintf(stderr, "[-] Incomplete batch payload received (got %d bytes, expected %zu)\n", pr, xfer_bytes);
-        free(rx_buf);
-        return -4;
+    ofls4_resp_t resp;
+    int rc = ofls4_transact_in(s, raw ? OFLS4_CMD_PAGES_READ_RAW : OFLS4_CMD_PAGES_READ,
+                               0U, block, start_page, page_count,
+                               rx_buf, (uint32_t)payload_bytes, ONENAND_PAGES_PER_BLOCK,
+                               true, 15000, &resp);
+    if (rc != 0) {
+        /* A -6 (CRC) keeps the last-received buffer for the raw dump path;
+         * anything else is fatal for this block. */
+        if (rc != -6) {
+            if (rc == -3 || rc == -4) {
+                fprintf(stderr, "[-] OFLS Batch Read error (blk=%u pg=%u+%u): status=0x%08X, bytes=%u (exp %zu)\n",
+                        block, start_page, page_count, resp.status, resp.bytes_done, payload_bytes);
+            } else {
+                fprintf(stderr, "[-] OFLS Batch Read transport failed (rc=%d, blk=%u)\n", rc, block);
+            }
+            free(rx_buf);
+            return rc;
+        }
     }
-
     memcpy(out_data, rx_buf, payload_bytes);
     if (out_page_status) {
         memcpy(out_page_status, rx_buf + payload_bytes, page_count);
     }
-
-    uint32_t calc_crc = ofls_crc32(rx_buf, xfer_bytes);
     free(rx_buf);
 
-    if (calc_crc != resp.crc32) {
-        fprintf(stderr, "[-] CRC32 mismatch on batch read (block %u): agent=0x%08X, host=0x%08X\n",
-                block, resp.crc32, calc_crc);
-        return -6;
-    }
-
-    if (!out_page_status && resp.status == 6U) {
+    if (rc != -6 && !out_page_status && resp.status == OFLS4_ERR_IO) {
         return -3;
     }
-
-    return 0;
+    return rc;
 }
 
 int flasher_ofls_write_pages(flasher_session_t *s, uint32_t block, uint32_t start_page,
                              uint32_t page_count, const uint8_t *data) {
-    return ofls_write_pages_impl(s, block, start_page, page_count, data, false);
+    return ofls_write_pages_impl(s, block, start_page, page_count, data, false, false);
 }
 
 int flasher_ofls_write_pages_raw(flasher_session_t *s, uint32_t block, uint32_t start_page,
                                  uint32_t page_count, const uint8_t *raw_data) {
-    return ofls_write_pages_impl(s, block, start_page, page_count, raw_data, true);
+    return ofls_write_pages_impl(s, block, start_page, page_count, raw_data, true, false);
+}
+
+int flasher_ofls_write_pages_sparse(flasher_session_t *s, uint32_t block, uint32_t start_page,
+                                    uint32_t page_count, const uint8_t *data, bool raw) {
+    return ofls_write_pages_impl(s, block, start_page, page_count, data, raw, true);
 }
 
 int flasher_ofls_read_pages(flasher_session_t *s, uint32_t block, uint32_t start_page,
@@ -1805,6 +1886,214 @@ int flasher_ofls_read_pages_raw(flasher_session_t *s, uint32_t block, uint32_t s
     return ofls_read_pages_impl(s, block, start_page, page_count, out_raw_data, out_page_status, true);
 }
 
+/* --- Streaming *_AT, memory, verify, stats ------------------------------ */
+
+int flasher_ofls_read_at(flasher_session_t *s, uint32_t offset, uint8_t *buf,
+                         uint32_t len, bool raw) {
+    if (!s || !s->transport || !buf || len == 0U) return -1;
+    if (flasher_ensure_open_psi(s) != 0) return -1;
+
+    uint32_t cap = raw ? (64U * ONENAND_RAW_PAGE_SIZE) : (64U * ONENAND_PAGE_SIZE);
+    if (s->ofls_max_payload && s->ofls_max_payload < cap) {
+        cap = s->ofls_max_payload;
+    }
+    uint32_t done = 0U;
+    int warned_io = 0;
+    while (done < len) {
+        uint32_t chunk = len - done;
+        if (chunk > cap) chunk = cap;
+        ofls4_resp_t resp;
+        int rc = ofls4_transact_in(s, OFLS4_CMD_NAND_READ_AT, raw ? OFLS4_FLAG_RAW : 0U,
+                                   offset + done, 0U, chunk, buf + done, chunk, 0U,
+                                   true, 15000, &resp);
+        if (rc != 0) {
+            fprintf(stderr, "[-] OFLS NAND_READ_AT failed at +0x%08X (rc=%d status=0x%08X)\n",
+                    offset + done, rc, resp.status);
+            return -1;
+        }
+        if (resp.status == OFLS4_ERR_IO && !warned_io) {
+            warned_io = 1;
+            fprintf(stderr, "[!] NAND_READ_AT: unreadable pages returned as 0xFF (offset 0x%08X)\n",
+                    offset + done);
+        }
+        done += chunk;
+    }
+    return 0;
+}
+
+int flasher_ofls_write_at(flasher_session_t *s, uint32_t offset, const uint8_t *buf,
+                          uint32_t len, bool raw) {
+    if (!s || !s->transport || !buf || len == 0U) return -1;
+    uint32_t stride = raw ? ONENAND_RAW_PAGE_SIZE : ONENAND_PAGE_SIZE;
+    if ((len % stride) != 0U || (offset % stride) != 0U) {
+        fprintf(stderr, "[-] OFLS NAND_WRITE_AT requires page-aligned offset/length\n");
+        return -1;
+    }
+    if (flasher_ensure_open_psi(s) != 0) return -1;
+
+    uint32_t cap = raw ? (64U * ONENAND_RAW_PAGE_SIZE) : (64U * ONENAND_PAGE_SIZE);
+    if (s->ofls_max_payload && s->ofls_max_payload < cap) {
+        cap = s->ofls_max_payload;
+    }
+    uint32_t done = 0U;
+    while (done < len) {
+        uint32_t chunk = len - done;
+        if (chunk > cap) chunk = cap;
+        uint32_t npages = chunk / stride;
+        size_t tx_len = (size_t)chunk + (size_t)npages * 4U;
+        uint8_t *tx = (uint8_t *)malloc(tx_len);
+        if (!tx) return -1;
+        for (uint32_t i = 0U; i < npages; i++) {
+            memcpy(tx + (size_t)i * (stride + 4U), buf + done + (size_t)i * stride, stride);
+            uint32_t crc = ofls_crc32(tx + (size_t)i * (stride + 4U), stride);
+            ofls4_write_le32(tx + (size_t)i * (stride + 4U) + stride, crc);
+        }
+        ofls4_resp_t resp;
+        int r = ofls4_transact_out(s, OFLS4_CMD_NAND_WRITE_AT, raw ? OFLS4_FLAG_RAW : 0U,
+                                   offset + done, 0U, chunk, tx, tx_len, 20000, &resp);
+        free(tx);
+        if (r != 0) {
+            fprintf(stderr, "[-] OFLS NAND_WRITE_AT transport failed at +0x%08X (err %d)\n",
+                    offset + done, r);
+            return -1;
+        }
+        if (resp.status == OFLS4_ERR_NVRAM) {
+            fprintf(stderr, "[-] Agent rejected NAND_WRITE_AT: protected block range!\n");
+            return -EPERM;
+        }
+        if (resp.status != OFLS4_OK || resp.bytes_done != chunk) {
+            fprintf(stderr, "[-] OFLS NAND_WRITE_AT failed at +0x%08X (status 0x%08X, bytes %u/%u)\n",
+                    offset + done, resp.status, resp.bytes_done, chunk);
+            return -1;
+        }
+        done += chunk;
+    }
+    return 0;
+}
+
+int flasher_ofls_mem_read(flasher_session_t *s, uint32_t addr, uint8_t *buf, uint32_t len) {
+    if (!s || !s->transport || !buf || len == 0U || len > 65536U) return -1;
+    if (flasher_ensure_open_psi(s) != 0) return -1;
+
+    ofls4_resp_t resp;
+    int rc = ofls4_transact_in(s, OFLS4_CMD_MEM_READ, 0U, addr, 0U, len,
+                               buf, len, 0U, true, 10000, &resp);
+    if (rc != 0) {
+        fprintf(stderr, "[-] OFLS MEM_READ failed at 0x%08X (rc=%d status=0x%08X)\n",
+                addr, rc, resp.status);
+        return -1;
+    }
+    return 0;
+}
+
+int flasher_ofls_mem_write(flasher_session_t *s, uint32_t addr, const uint8_t *buf, uint32_t len) {
+    if (!s || !s->transport || !buf || len == 0U || len > 131072U) return -1;
+    if (flasher_ensure_open_psi(s) != 0) return -1;
+
+    uint8_t *tx = (uint8_t *)malloc((size_t)len + 4U);
+    if (!tx) return -1;
+    memcpy(tx, buf, len);
+    uint32_t crc = ofls_crc32(tx, len);
+    ofls4_write_le32(tx + len, crc);
+
+    ofls4_resp_t resp;
+    int r = ofls4_transact_out(s, OFLS4_CMD_MEM_WRITE, 0U, addr, 0U, len,
+                               tx, (size_t)len + 4U, 10000, &resp);
+    free(tx);
+    if (r != 0 || resp.status != OFLS4_OK || resp.bytes_done != len || resp.payload_crc != crc) {
+        fprintf(stderr, "[-] OFLS MEM_WRITE failed at 0x%08X (err %d status 0x%08X)\n",
+                addr, r, resp.status);
+        return -1;
+    }
+    return 0;
+}
+
+int flasher_ofls_otp_read(flasher_session_t *s, uint32_t page, uint8_t *buf) {
+    if (!s || !s->transport || !buf || page >= ONENAND_OTP_PAGES) return -1;
+    if (flasher_ensure_open_psi(s) != 0) return -1;
+
+    ofls4_resp_t resp;
+    int rc = ofls4_transact_in(s, OFLS4_CMD_OTP_READ, 0U, page, 0U, 1U,
+                               buf, ONENAND_PAGE_SIZE, 0U, true, 10000, &resp);
+    if (rc != 0) {
+        fprintf(stderr, "[-] OFLS OTP_READ failed (page %u, rc=%d status=0x%08X)\n",
+                page, rc, resp.status);
+        return -1;
+    }
+    return 0;
+}
+
+int flasher_ofls_verify_pages(flasher_session_t *s, uint32_t block, uint32_t start_page,
+                              uint32_t page_count, const uint32_t *expected_crcs, bool raw,
+                              ofls4_verify_result_t *out_result) {
+    if (!s || !s->transport || !expected_crcs || page_count == 0U ||
+        page_count > ONENAND_PAGES_PER_BLOCK ||
+        start_page > (ONENAND_PAGES_PER_BLOCK - page_count)) {
+        return -1;
+    }
+    if (flasher_ensure_open_psi(s) != 0) return -1;
+
+    size_t list_bytes = (size_t)page_count * 4U;
+    uint8_t *tx = (uint8_t *)malloc(list_bytes + 4U);
+    if (!tx) return -1;
+    for (uint32_t i = 0U; i < page_count; i++) {
+        ofls4_write_le32(tx + (size_t)i * 4U, expected_crcs[i]);
+    }
+    uint32_t list_crc = ofls_crc32(tx, list_bytes);
+    ofls4_write_le32(tx + list_bytes, list_crc);
+
+    ofls4_resp_t resp;
+    int r = ofls4_transact_out(s, OFLS4_CMD_VERIFY_PAGES, raw ? OFLS4_FLAG_RAW : 0U,
+                               block, start_page, page_count, tx, list_bytes + 4U,
+                               15000, &resp);
+    free(tx);
+    if (r != 0) {
+        fprintf(stderr, "[-] OFLS VERIFY_PAGES transport failed (err %d)\n", r);
+        return -1;
+    }
+    if (resp.status != OFLS4_OK && resp.status != OFLS4_ERR_ECC && resp.status != OFLS4_ERR_IO) {
+        fprintf(stderr, "[-] OFLS VERIFY_PAGES rejected (status 0x%08X)\n", resp.status);
+        return -1;
+    }
+    uint8_t res[24];
+    if (ofls_read_exact(s->transport, res, sizeof(res), 10000) != (int)sizeof(res)) {
+        fprintf(stderr, "[-] OFLS VERIFY_PAGES: short bitmap payload\n");
+        return -2;
+    }
+    if (ofls_crc32(res, sizeof(res)) != resp.payload_crc) {
+        fprintf(stderr, "[-] OFLS VERIFY_PAGES: bitmap CRC mismatch\n");
+        return -6;
+    }
+    if (out_result) {
+        out_result->mismatch_bitmap =
+            (uint64_t)(res[0] | (res[1] << 8) | (res[2] << 16) | ((uint32_t)res[3] << 24)) |
+            ((uint64_t)(res[4] | (res[5] << 8) | (res[6] << 16) | ((uint32_t)res[7] << 24)) << 32);
+        out_result->ecc_bitmap = (uint64_t)(res[8] | (res[9] << 8) | (res[10] << 16) | ((uint32_t)res[11] << 24)) |
+            ((uint64_t)(res[12] | (res[13] << 8) | (res[14] << 16) | ((uint32_t)res[15] << 24)) << 32);
+        out_result->io_bitmap = (uint64_t)(res[16] | (res[17] << 8) | (res[18] << 16) | ((uint32_t)res[19] << 24)) |
+            ((uint64_t)(res[20] | (res[21] << 8) | (res[22] << 16) | ((uint32_t)res[23] << 24)) << 32);
+        out_result->mismatch_count = resp.bytes_done;
+    }
+    return 0;
+}
+
+int flasher_ofls_get_stats(flasher_session_t *s, ofls4_stats_t *out_stats) {
+    if (!s || !s->transport || !out_stats) return -1;
+    if (flasher_ensure_open_psi(s) != 0) return -1;
+
+    ofls4_resp_t resp;
+    int rc = ofls4_transact_in(s, OFLS4_CMD_GET_STATS, 0U, 0U, 0U, 0U,
+                               (uint8_t *)out_stats, (uint32_t)sizeof(*out_stats), 0U,
+                               false, 5000, &resp);
+    if (rc != 0) {
+        fprintf(stderr, "[-] OFLS GET_STATS failed (rc=%d)\n", rc);
+        return -1;
+    }
+    return 0;
+}
+
+/* --- ECC self-test and reset -------------------------------------------- */
+
 int flasher_ofls_test_ecc(flasher_session_t *s, uint32_t test_block, uint8_t *out_spare) {
     if (!s || !s->transport) return -1;
 
@@ -1813,29 +2102,19 @@ int flasher_ofls_test_ecc(flasher_session_t *s, uint32_t test_block, uint8_t *ou
                 test_block, ONENAND_PROTECTED_BLOCK_START - 1);
         return -1;
     }
+    if (flasher_ensure_open_psi(s) != 0) return -1;
 
     printf("\n================================================================================\n");
     printf("[*] Running Hardware ECC Generation Test on OneNAND Block %u\n", test_block);
     printf("================================================================================\n");
 
-    ofls_cmd_t cmd = {MAGIC_OFLS_CMD, OFLS_CMD_TEST_ECC, test_block, 0};
-    if (transport_write(s->transport, &cmd, sizeof(cmd)) != (int)sizeof(cmd)) {
-        fprintf(stderr, "[-] Failed to write OFLS TEST_ECC command\n");
-        return -1;
-    }
-
-    ofls_resp_t resp;
-    int r = transport_read(s->transport, &resp, sizeof(resp), 15000);
-    if (r != (int)sizeof(resp) || resp.magic != MAGIC_OFLS_RESP) {
-        fprintf(stderr, "[-] Failed reading OFLS TEST_ECC response header\n");
-        return -2;
-    }
-
     uint8_t spare_buf[64];
-    int sr = transport_read(s->transport, spare_buf, 64, 5000);
-    if (sr != 64) {
-        fprintf(stderr, "[-] Incomplete spare payload received for TEST_ECC (got %d bytes, expected 64)\n", sr);
-        return -3;
+    ofls4_resp_t resp;
+    int rc = ofls4_transact_in(s, OFLS4_CMD_TEST_ECC, OFLS4_FLAG_CONFIRM, test_block, 0U, 0U,
+                               spare_buf, sizeof(spare_buf), 0U, false, 15000, &resp);
+    if (rc != 0 || resp.status != OFLS4_OK) {
+        fprintf(stderr, "[-] HARDWARE ECC VERIFICATION FAILED (rc=%d, status=%d)!\n", rc, resp.status);
+        return -4;
     }
 
     if (out_spare) {
@@ -1883,15 +2162,14 @@ int flasher_ofls_test_ecc(flasher_session_t *s, uint32_t test_block, uint8_t *ou
         printf("\n");
     }
 
-    if (resp.status != 0 || ecc_ok_sectors != 4) {
-        fprintf(stderr, "[-] HARDWARE ECC VERIFICATION FAILED (status=%d, valid sectors=%d/4)!\n",
-                resp.status, ecc_ok_sectors);
+    if (ecc_ok_sectors != 4) {
+        fprintf(stderr, "[-] HARDWARE ECC VERIFICATION FAILED (valid sectors=%d/4)!\n", ecc_ok_sectors);
         return -4;
     }
 
     printf("[+] ============================================================================\n");
     printf("[+] SUCCESS: OneNAND Hardware ECC Engine is OPERATIONAL on physical chip!\n");
-    printf("[+] Parity bytes (+6..+9) across all 4 sectors were automatically written by controller.\n");
+    printf("[+] Parity bytes across all 4 sectors were automatically written by controller.\n");
     printf("[+] Block 0 written with this driver will satisfy Silicon Boot ROM ECC checks.\n");
     printf("[+] ============================================================================\n");
 
@@ -1901,9 +2179,20 @@ int flasher_ofls_test_ecc(flasher_session_t *s, uint32_t test_block, uint8_t *ou
 int flasher_ofls_reset(flasher_session_t *s) {
     /* OFLS_CMD_RESET only makes the RAM agent detach USB and stop; it does NOT
      * reboot the phone. Do not claim otherwise. */
+    int acked = 0;
+    if (s && s->transport && s->ofls_hello_done) {
+        ofls4_resp_t resp;
+        if (ofls4_transact(s, OFLS4_CMD_RESET, 0U, 0U, 0U, 0U, 1000, false, &resp) == 0 &&
+            resp.status == OFLS4_OK) {
+            acked = 1;
+        }
+    }
     g_active_ofls_session = NULL;
-    ofls_resp_t resp;
-    if (ofls_send_cmd(s, OFLS_CMD_RESET, 0, 0, &resp, 1000) == 0) {
+    if (s) {
+        s->ofls_hello_done = false;
+        s->ofls_session = 0U;
+    }
+    if (acked) {
         printf("[*] RAM agent stopped. Power-cycle the phone to boot it.\n");
     } else {
         printf("[!] No reset ACK from RAM agent. Power-cycle the phone to boot it.\n");
@@ -2128,7 +2417,7 @@ int flasher_flash_binary_to_partition(flasher_session_t *s, const char *bin_path
             }
         }
 
-        if (flasher_ofls_write_pages(s, blk, 0, count, block_buf) != 0) {
+        if (flasher_ofls_write_pages_sparse(s, blk, 0, count, block_buf, false) != 0) { /* target blocks were just erased */
             fprintf(stderr, "\n[-] Write failed at Block %u (%u pages)\n", blk, count);
             fclose(f);
             return -1;

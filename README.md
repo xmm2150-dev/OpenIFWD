@@ -10,13 +10,14 @@ Device communication is **USB-only**: `libusb-1.0`, `-p usb`, Bulk OUT `EP 0x02`
 
 ## Architecture & Boot Flow
 
-`openIFWD` implements **one stage**: it uploads the built-in open-source `open_psi_ram.bin` (`12 200 B`) and talks to it directly. No vendor PSI and no separate SDRAM Stage-2 agent are used.
+`openIFWD` implements **one stage**: it uploads the built-in open-source `open_psi_ram.bin` (`30 160 B`) and talks to it directly. No vendor PSI and no separate SDRAM Stage-2 agent are used.
 
 1. **Boot ROM handshake (USB):** `openifwd` opens the phone's USB device, synchronizes with the Boot ROM (`ATAT` bulk probes until the 12-byte `0xF0 0x0A … 0xFF` identification frame arrives), then sends Boot ROM command `0x30` + `u16le` length + `open_psi_ram_binary` + XOR-8; the Boot ROM acknowledges (`0x01`) and jumps into SYSRAM `0x00080000`.
-2. **Readiness beacon (one-stage open_psi):** `open_psi_ram` initializes clocks/SDRAM/EBU/DWC2 and emits a 16-byte `RESP`/`PONG` beacon on `EP 0x83` (`magic='RESP'`, `status=0`, `bytes_done = protocol version 2`, `crc32='PONG'`). The host then speaks to it directly.
-3. **OFLS v2 + RDMP:** the same agent serves both command groups:
-   - **OFLS v2** for OneNAND work (`0x01..0x0F`): ping, flash ID, block erase, page read/write (main and main+spare), batched page reads/writes (`0x0A..0x0D`, up to 64 pages — a full 128 KB block — per USB command; the agent stages data in its SDRAM batch buffer at `0x60100000`, validates a trailing CRC32 before programming, and tracks per-page ECC/read status), `RAM_WRITE` (`0x0E`) / `RAM_EXEC` (`0x0F`).
-   - **RDMP** for dumps: `PING`, `READ` (abort-tolerant word reads up to 2048 B), `NAND` (2048-byte page), `MORB` (Boot ROM copy), `OTPR` (OneNAND OTP page), `REBT` (soft-disconnect).
+2. **Readiness beacon (one-stage open_psi):** `open_psi_ram` initializes clocks/SDRAM/EBU/DWC2 and emits a 16-byte `RESP`/`PONG` beacon on `EP 0x83` (`magic='RESP'`, `status=0`, `version = 4`, `crc32='PONG'`). The host then speaks to it directly.
+3. **OFLS v4:** one unified protocol (32-byte CRC-covered frames, HELLO session negotiation, seq + idempotent retries for destructive ops):
+   - **Flashing** (`0x01..0x0F`): HELLO, flash ID, sliced block erase (also exposed as `JOB_*`), page read/write (main and main+spare), batched page reads/writes (`0x0A..0x0D`, up to 64 pages — a full 128 KB block — per USB command; SDRAM staging at `0x60100000`, trailing CRC32 validated before programming, per-page ECC/read status), `RAM_WRITE` (`0x0E`, chunked) / `RAM_EXEC` (`0x0F`).
+   - **Streaming & verify** (`0x10..0x17`): `NAND_READ_AT`/`NAND_WRITE_AT` byte-offset streams (write side ping-pongs DMA with NAND programming), `MEM_READ`/`MEM_WRITE` (the former RDMP dump path, CRC-checked), `VERIFY_PAGES` (device-side CRC-list comparison returning mismatch bitmaps), sparse batch writes, `GET_STATS`, `OTP_READ`.
+   - **Jobs** (`0x18..0x1B`): `JOB_START/JOB_STATUS/JOB_CONTINUE/JOB_CANCEL` sliced erase/verify that the host can poll and cancel.
 
 Wire format and image/package layouts: [`Documentation/protocol.txt`](Documentation/protocol.txt).
 
@@ -50,11 +51,12 @@ Wire format and image/package layouts: [`Documentation/protocol.txt`](Documentat
 - **Firmware Flashing (`flash`):** Block 0 uses the built-in `open_psi_packed.bin` by default (`--flash-psi [file]` overrides, `--no-flash-psi` skips); unpacks Tag 12 payloads (stripping 28-byte subheaders), multi-block SLB (`--slb`), `CODE`/`BSY` (`--bsy` / `--fls`), `CSC`/`CDS` (`--cds`), and experimental `IDF@` -> FAT16 -> XSR2 flashing (`--dffs --experimental-dffs`, optional `--format-ifs`). Auto-detects companion `.fls`/`.dffs` files unless `--no-auto` is passed.
 - **Direct OneNAND Tools (`flasher-*`):** `flasher-boot`, `flasher-ping`, `flasher-id` (`MANUF_ID 0x00EC`, `DEV_ID 0x0030` / `0x0055`), `flasher-erase` (decodes `CTRL_STATUS`/`WP_STATUS`/`INT_STATUS` on failure), `flasher-write` (batch streaming or `--page X` single-page), `flasher-read` (`-x`/`--all`/`--spare`), `flasher-test-ecc`, `flasher-boot-flag` (`--get`/`--set`), `flasher-reset`.
 - **Dumping (`dump-*` / `scan-*`):**
-  - `dump-nand`: main area only (`RDMP NAND`, 2048 B/page) or `--spare` (OFLS v2 batched 2112 B/page + CRC32 + `.errlog`).
+  - `dump-nand`: main area only (`NAND_READ_AT`, 128 KB chunks) or `--spare` (OFLS v4 batched 2112 B/page + CRC32 + `.errlog`).
   - `dump-nvram`: backs up blocks `978..985` (`DYN_EEP`, main or `--spare`).
-  - `dump-bootrom`: reads 32 KB mask Boot ROM at `0x00400000` (`RDMP MORB`).
-  - `dump-otp`: read-only OneNAND OTP area (64 pages, `RDMP OTPR`).
-  - `dump-memory` / `scan-memory` / `scan-pages`: abort-tolerant arbitrary memory/MMIO reads.
+  - `dump-bootrom`: reads 32 KB mask Boot ROM at `0x00400000` (`MEM_READ`).
+  - `dump-otp`: read-only OneNAND OTP area (64 pages, `OTP_READ`).
+  - `dump-memory` / `scan-memory` / `scan-pages`: abort-tolerant arbitrary memory/MMIO reads (`MEM_READ`).
+  - `stats`: HELLO negotiation info + agent `GET_STATS` counters.
 - **CPU identification:** `cpuid` — reads the target `CP15 c0` Main ID Register and reports `MIDR = 0x410FB767` = ARM1176JZF-S (`ARMv6KZ`), r0p7.
 - **FLS Inspection:** `info <file.fls>`, `unpack <file.fls> [out_dir]`.
 - **GTK+ 3 GUI (`openifwd-gui`):** File pickers, USB polling, progress bars, and Polkit (`pkexec`) privilege escalation.
@@ -107,7 +109,7 @@ sudo ./openifwd flash-pkg -p usb -i firmware.tar.zst
 sudo ./openifwd ram-boot -p usb -i kernel.oimg --addr 0x60008000
 sudo ./openifwd pack-oimg -i kernel.bin -o kernel.oimg --addr 0x60008000 --name catfish-os
 
-# Raw NAND dump (OFLS v2 batched 2112 B/page + CRC32 + errlog)
+# Raw NAND dump (OFLS v4 batched 2112 B/page + CRC32 + errlog)
 sudo ./openifwd dump-nand -p usb -b 0 -c 1024 --spare -o nand_full_raw.bin
 
 # Safe NVRAM backup (DYN_EEP 978..985) and STATIC_EEP (986..997, contains IMEI)

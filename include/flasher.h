@@ -36,7 +36,13 @@ typedef struct {
     flasher_config_t config;
     uint8_t chip_id;
     uint32_t target_platform;
-    uint32_t ofls_proto_version;
+    uint32_t ofls_proto_version; /* negotiated OFLS version (4) */
+    uint32_t ofls_seq;           /* next sequence number source */
+    uint32_t ofls_session;       /* HELLO-negotiated session id */
+    uint32_t ofls_features;      /* OFLS4_CAP_* bitmask from HELLO */
+    uint32_t ofls_max_batch_pages;
+    uint32_t ofls_max_payload;
+    bool ofls_hello_done;
 } flasher_session_t;
 
 /* Samsung GT-S5222 OneNAND Partition Map (XSR Layout) */
@@ -91,9 +97,7 @@ typedef struct {
 #define ONENAND_TOTAL_BLOCKS         1024U
 #define ONENAND_OTP_PAGES            64U
 
-/* Magic Tokens for the RDMP dump server (on the wire little-endian bytes) */
-#define MAGIC_CMD_DUMP_BOOTROM       0x42524F4D /* wire bytes "MORB" = reversed "BROM" */
-#define MAGIC_CMD_OTP_READ           0x5250544F /* "OTPR" */
+/* OFLS v4 replaces the legacy RDMP dump magics (MEM_READ/OTP_READ). */
 
 static inline bool is_flash_range_safe(uint32_t addr, uint32_t length) {
     uint32_t end = addr + length;
@@ -161,42 +165,172 @@ int flasher_pack_oimg(const char *in_path, const char *out_path, uint32_t load_a
 uint32_t flasher_crc32(const void *data, size_t len);
 int flasher_ofls_ram_write(flasher_session_t *s, uint32_t sdram_addr, const uint8_t *data, size_t len);
 int flasher_ofls_ram_exec(flasher_session_t *s, uint32_t entry_addr);
+int flasher_ofls_read_at(flasher_session_t *s, uint32_t offset, uint8_t *buf,
+                         uint32_t len, bool raw);
+int flasher_ofls_write_at(flasher_session_t *s, uint32_t offset, const uint8_t *buf,
+                          uint32_t len, bool raw);
+int flasher_ofls_mem_read(flasher_session_t *s, uint32_t addr, uint8_t *buf, uint32_t len);
+int flasher_ofls_mem_write(flasher_session_t *s, uint32_t addr, const uint8_t *buf, uint32_t len);
+int flasher_ofls_otp_read(flasher_session_t *s, uint32_t page, uint8_t *buf);
+int flasher_ofls_write_pages_sparse(flasher_session_t *s, uint32_t block, uint32_t start_page,
+                                    uint32_t page_count, const uint8_t *data, bool raw);
 
-/* Open Flasher (OFLS / RESP) Protocol API */
-#define MAGIC_OFLS_CMD               0x534C464FU /* 'OFLS' */
-#define MAGIC_OFLS_RESP              0x50534552U /* 'RESP' */
-#define MAGIC_OFLS_PONG              0x474E4F50U /* 'PONG' */
+/* Open Flasher (OFLS v4) Protocol API.
+ *
+ * Clean-break successor of v2/v3: 32-byte CRC32-covered frames, HELLO
+ * session negotiation, seq/idempotency, sliced jobs, streaming *_AT
+ * transfers, VERIFY_PAGES, sparse batches and GET_STATS. The full wire
+ * specification lives in Documentation/protocol.txt; the device side is
+ * dwdtoolsrc/open_psi/src/ofls4.c (agent.h carries identical constants).
+ */
+#define OFLS4_MAGIC_CMD              0x344C464FU /* 'OFL4' */
+#define OFLS4_MAGIC_RESP             0x34505352U /* 'RSP4' */
+#define OFLS4_HDR_SIZE               32U
+#define OFLS4_VERSION                4U
+#define MAGIC_OFLS_RESP_BEACON       0x50534552U /* 'RESP' bootstrap beacon */
+#define MAGIC_OFLS_PONG              0x474E4F50U /* 'PONG' bootstrap beacon */
 
-#define OFLS_CMD_PING                0x01U
-#define OFLS_CMD_FLASH_ID            0x02U
-#define OFLS_CMD_BLOCK_ERASE         0x03U
-#define OFLS_CMD_PAGE_WRITE          0x04U
-#define OFLS_CMD_PAGE_READ           0x05U
-#define OFLS_CMD_RESET               0x06U
-#define OFLS_CMD_TEST_ECC            0x07U
-#define OFLS_CMD_PAGE_READ_RAW       0x08U
-#define OFLS_CMD_PAGE_WRITE_RAW      0x09U
-#define OFLS_CMD_PAGES_WRITE         0x0AU
-#define OFLS_CMD_PAGES_WRITE_RAW     0x0BU
-#define OFLS_CMD_PAGES_READ          0x0CU
-#define OFLS_CMD_PAGES_READ_RAW      0x0DU
-#define OFLS_CMD_RAM_WRITE           0x0EU
-#define OFLS_CMD_RAM_EXEC            0x0FU
+#define OFLS4_FLAG_CONFIRM           (1U << 0)
+#define OFLS4_FLAG_RAW               (1U << 1)
+
+#define OFLS4_RESP_DONE              (1U << 0)
+#define OFLS4_RESP_MORE              (1U << 1)
+#define OFLS4_RESP_CACHED            (1U << 2)
+
+#define OFLS4_OK                     0U
+#define OFLS4_ERR_ARG                1U
+#define OFLS4_ERR_ERASE              2U
+#define OFLS4_ERR_USB                3U
+#define OFLS4_ERR_WRITE              4U
+#define OFLS4_ERR_ECC                5U
+#define OFLS4_ERR_IO                 6U
+#define OFLS4_ERR_NAND_INIT          7U
+#define OFLS4_ERR_CRC                8U
+#define OFLS4_ERR_UNSUPPORTED        9U
+#define OFLS4_ERR_SESSION            10U
+#define OFLS4_ERR_SEQ_CONFLICT       11U
+#define OFLS4_ERR_NOT_FOUND          12U
+#define OFLS4_ERR_BUSY               13U
+#define OFLS4_ERR_NVRAM              0xEE01U
+
+#define OFLS4_CAP_HDR_CRC32          (1U << 0)
+#define OFLS4_CAP_SEQ                (1U << 1)
+#define OFLS4_CAP_IDEMPOTENT         (1U << 2)
+#define OFLS4_CAP_BATCH              (1U << 3)
+#define OFLS4_CAP_STREAM_AT          (1U << 4)
+#define OFLS4_CAP_VERIFY             (1U << 5)
+#define OFLS4_CAP_SPARSE             (1U << 6)
+#define OFLS4_CAP_JOBS               (1U << 7)
+#define OFLS4_CAP_STATS              (1U << 8)
+#define OFLS4_CAP_MEM                (1U << 9)
+#define OFLS4_CAP_OTP                (1U << 10)
+#define OFLS4_CAP_ASYNC_STREAM       (1U << 11)
+
+#define OFLS4_CMD_HELLO              0x01U
+#define OFLS4_CMD_FLASH_ID           0x02U
+#define OFLS4_CMD_BLOCK_ERASE        0x03U
+#define OFLS4_CMD_PAGE_WRITE         0x04U
+#define OFLS4_CMD_PAGE_READ          0x05U
+#define OFLS4_CMD_RESET              0x06U
+#define OFLS4_CMD_TEST_ECC           0x07U
+#define OFLS4_CMD_PAGE_READ_RAW      0x08U
+#define OFLS4_CMD_PAGE_WRITE_RAW     0x09U
+#define OFLS4_CMD_PAGES_WRITE        0x0AU
+#define OFLS4_CMD_PAGES_WRITE_RAW    0x0BU
+#define OFLS4_CMD_PAGES_READ         0x0CU
+#define OFLS4_CMD_PAGES_READ_RAW     0x0DU
+#define OFLS4_CMD_RAM_WRITE          0x0EU
+#define OFLS4_CMD_RAM_EXEC           0x0FU
+#define OFLS4_CMD_NAND_READ_AT       0x10U
+#define OFLS4_CMD_NAND_WRITE_AT      0x11U
+#define OFLS4_CMD_MEM_READ           0x12U
+#define OFLS4_CMD_MEM_WRITE          0x13U
+#define OFLS4_CMD_VERIFY_PAGES       0x14U
+#define OFLS4_CMD_PAGES_WRITE_SPARSE 0x15U
+#define OFLS4_CMD_GET_STATS          0x16U
+#define OFLS4_CMD_OTP_READ           0x17U
+#define OFLS4_CMD_JOB_START          0x18U
+#define OFLS4_CMD_JOB_STATUS         0x19U
+#define OFLS4_CMD_JOB_CONTINUE       0x1AU
+#define OFLS4_CMD_JOB_CANCEL         0x1BU
+#define OFLS4_JOB_ERASE              1U
+#define OFLS4_JOB_VERIFY             2U
+
+/* Backwards-readable aliases for the command names used by callers. */
+#define OFLS_CMD_HELLO               OFLS4_CMD_HELLO
+#define OFLS_CMD_FLASH_ID            OFLS4_CMD_FLASH_ID
+#define OFLS_CMD_BLOCK_ERASE         OFLS4_CMD_BLOCK_ERASE
+#define OFLS_CMD_PAGE_WRITE          OFLS4_CMD_PAGE_WRITE
+#define OFLS_CMD_PAGE_READ           OFLS4_CMD_PAGE_READ
+#define OFLS_CMD_RESET               OFLS4_CMD_RESET
+#define OFLS_CMD_TEST_ECC            OFLS4_CMD_TEST_ECC
+#define OFLS_CMD_PAGE_READ_RAW       OFLS4_CMD_PAGE_READ_RAW
+#define OFLS_CMD_PAGE_WRITE_RAW      OFLS4_CMD_PAGE_WRITE_RAW
+#define OFLS_CMD_PAGES_WRITE         OFLS4_CMD_PAGES_WRITE
+#define OFLS_CMD_PAGES_WRITE_RAW     OFLS4_CMD_PAGES_WRITE_RAW
+#define OFLS_CMD_PAGES_READ          OFLS4_CMD_PAGES_READ
+#define OFLS_CMD_PAGES_READ_RAW      OFLS4_CMD_PAGES_READ_RAW
+#define OFLS_CMD_RAM_WRITE           OFLS4_CMD_RAM_WRITE
+#define OFLS_CMD_RAM_EXEC            OFLS4_CMD_RAM_EXEC
 
 typedef struct __attribute__((packed)) {
-    uint32_t magic;    /* 'OFLS' (0x534C464F) */
-    uint32_t cmd;      /* CMD ID */
-    uint32_t addr;     /* Block index or target address */
-    uint32_t length;   /* Page index, block count, or payload len */
-} ofls_cmd_t;
+    uint32_t magic;    /* OFLS4_MAGIC_CMD */
+    uint16_t cmd;      /* OFLS4_CMD_* */
+    uint16_t flags;    /* OFLS4_FLAG_* */
+    uint32_t seq;      /* echoed in every response */
+    uint32_t session;  /* HELLO-negotiated (0 while negotiating) */
+    uint32_t addr;     /* block / byte offset / memory address */
+    uint32_t arg0;     /* page / start_page / job id (per command) */
+    uint32_t arg1;     /* count / byte length (per command) */
+    uint32_t hdr_crc;  /* CRC32 over the first 28 bytes */
+} ofls4_cmd_t;
 
 typedef struct __attribute__((packed)) {
-    uint32_t magic;    /* 'RESP' (0x50534552) */
-    uint32_t status;   /* 0 = OK, !0 = Error code (0xEE01 = NVRAM protected) */
-    uint32_t bytes_done;
-    uint32_t crc32;
-} ofls_resp_t;
+    uint32_t magic;        /* OFLS4_MAGIC_RESP */
+    uint16_t status;       /* OFLS4_OK / OFLS4_ERR_* */
+    uint16_t flags;        /* OFLS4_RESP_* */
+    uint32_t seq;          /* echo of the request seq */
+    uint32_t session;      /* echo of the request session */
+    uint32_t bytes_done;   /* payload bytes / units this request */
+    uint32_t progress;     /* next block / global page / byte offset */
+    uint32_t payload_crc;  /* CRC32 of following payload (job id for JOB_*) */
+    uint32_t hdr_crc;
+} ofls4_resp_t;
 
+typedef struct __attribute__((packed)) {
+    uint32_t version;          /* OFLS4_VERSION */
+    uint32_t features;         /* OFLS4_CAP_* bitmask */
+    uint32_t max_batch_pages;
+    uint32_t max_payload;
+    uint32_t header_size;
+    uint32_t response_size;
+    uint32_t batch_buf_bytes;
+    uint32_t session_id;
+} ofls4_hello_info_t;
+
+typedef struct __attribute__((packed)) {
+    uint32_t cmd_count;
+    uint32_t erase_blocks;
+    uint32_t pages_read;
+    uint32_t pages_written;
+    uint32_t ecc_warnings;
+    uint32_t io_errors;
+    uint32_t jobs_done;
+    uint32_t session_id;
+} ofls4_stats_t;
+
+typedef struct {
+    uint64_t mismatch_bitmap; /* bit i: page i(slice-relative) differs */
+    uint64_t ecc_bitmap;      /* bit i: ECC warning on page i */
+    uint64_t io_bitmap;       /* bit i: unreadable page i */
+    uint32_t mismatch_count;
+} ofls4_verify_result_t;
+
+int flasher_ofls_hello(flasher_session_t *s, ofls4_hello_info_t *out_info);
+int flasher_ofls_get_stats(flasher_session_t *s, ofls4_stats_t *out_stats);
+int flasher_ofls_verify_pages(flasher_session_t *s, uint32_t block, uint32_t start_page,
+                              uint32_t page_count, const uint32_t *expected_crcs, bool raw,
+                              ofls4_verify_result_t *out_result);
 int flasher_ensure_open_psi(flasher_session_t *s);
 int flasher_ofls_ping(flasher_session_t *s);
 int flasher_ofls_id(flasher_session_t *s, uint16_t *out_mfr, uint16_t *out_dev);

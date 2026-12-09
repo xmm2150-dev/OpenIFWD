@@ -9,11 +9,12 @@ and the built-in open_psi agent, the BSR/OIMG image headers, and the .tar.zst
 firmware package format.
 
 openifwd implements a single stage: it uploads the built-in open-source
-open_psi_ram.bin (see section 1) and talks to it directly. There is no vendor
-PSI upload and no separate SDRAM Stage-2 agent: the legacy vendor-PSI path
-(stock psi_ram.bin / *_psi.fls plus the embedded open_flasher / ram_dumper
-agents) has been removed intentionally. All flashing and dumping operations are
-served by open_psi itself.
+open_psi_ram.bin (see section 1) and talks to it directly over OFLS v4.
+There is no vendor PSI upload and no separate SDRAM Stage-2 agent: the legacy
+vendor-PSI path (stock psi_ram.bin / *_psi.fls plus the embedded open_flasher /
+ram_dumper agents) has been removed intentionally. All flashing and dumping
+operations are served by open_psi itself; the old RDMP magic-word dump
+protocol was merged into OFLS v4 (MEM_READ / NAND_READ_AT / OTP_READ).
 
 
 1. Boot Flow and Memory Map
@@ -26,7 +27,7 @@ Two boot paths are supported out of masked Boot ROM:
        Boot ROM --(0x30)--> open_psi_ram (SYSRAM 0x00080000)
                                 |
                                 +-- 16-byte RESP/PONG beacon on EP 0x83
-                                +-- OFLS v2 (flashing) + RDMP (dumps) over USB
+                                +-- OFLS v4 (flashing, dumps, jobs) over USB
                                 +-- CMD_RAM_WRITE / CMD_RAM_EXEC -> SDRAM payload
 
   2) Autonomous OneNAND boot (KFM1G16Q2C, 1024 blocks x 128 KiB):
@@ -38,7 +39,10 @@ Two boot paths are supported out of masked Boot ROM:
 
 Memory boundaries:
   SYSRAM       0x00080000 .. 0x000BFFFF  (open_psi code, stacks, DMA buffers)
-  SDRAM        0x60000000 .. 0x63FFFFFF  (64 MiB, OS load target & scratch)
+  SDRAM        0x60000000 .. 0x63FFFFFF  (64 MiB, OS load target & scratch;
+                                          batch staging at 0x60100000, ping-pong
+                                          partner at 0x60121000; CP15 MIDR stash
+                                          at 0x60070000)
   OneNAND      blocks 0 .. 977           (writable area, ~122 MiB)
   OneNAND      blocks 978 .. 1023        (PROTECTED: NVRAM, IMEI, BBM/XSR)
 
@@ -47,133 +51,200 @@ and inside the target agent (open_psi_ram). The sole exception is block 995
 when explicitly updating the FUS boot flag (flasher-boot-flag).
 
 
-2. USB Protocol (open_psi_ram)
---------------------------------------------------------------------------------
+2. USB Protocol (open_psi_ram) — OFLS v4
 
-2.1. Startup and Readiness Beacon (1-stage)
+OFLS v4 is a clean-break successor of v2/v3 (no wire compatibility; v2 remains
+in git history). All host<->device traffic uses Bulk OUT EP 0x02 and Bulk IN
+EP 0x83 on the DWC2 controller at 0xE2200000 (0xE4800000 is only the PHY/glue).
+Every request/response is a 32-byte little-endian frame with a CRC32 header;
+payloads follow the frame on the same endpoints per the rules in 2.3.
 
-Once loaded to 0x00080000 via Boot ROM command 0x30 (image size 12200 bytes),
-open_psi_ram initializes
-clocks, SDRAM, EBU, and the DWC2 USB controller (0xE2200000; 0xE4800000 is only
-the PHY/glue wrapper, not the controller base), then transmits a 16-byte
-readiness beacon on Bulk IN (EP 0x83):
+2.1. Bootstrap: Boot ROM upload, beacon, HELLO session
+
+Once loaded to 0x00080000 via Boot ROM command 0x30 (image size 30160 bytes),
+open_psi_ram initializes clocks, SDRAM, EBU and DWC2, then transmits the
+16-byte readiness beacon on Bulk IN:
 
   Offset  Size  Value
   0x00    4     0x50534552  ("RESP")
   0x04    4     0x00000000  (status = OK)
-  0x08    4     0x00000002  (OFLS protocol version = 2)
+  0x08    4     0x00000004  (OFLS protocol version = 4)
   0x0C    4     0x474E4F50  ("PONG")
 
-openifwd reads EP 0x83 with a 16-byte buffer and requires exactly this beacon
-(RESP + PONG with status 0). There is no two-stage fallback: stock PSI and the
-open_flasher / ram_dumper SDRAM agents are gone.
+The host then negotiates a session with CMD_HELLO (0x01, session field 0):
+the agent assigns a fresh session id, resets job/idempotency state, and
+replies (status=0, bytes_done=32, payload_crc=feature bitmask) followed by a
+32-byte hello-info payload:
+
+  struct ofls4_hello_info {   /* 32 bytes, right after the HELLO response */
+      u32 version;            /* 4 */
+      u32 features;           /* OFLS4_CAP_* bitmask (see 2.4) */
+      u32 max_batch_pages;    /* 64 */
+      u32 max_payload;        /* largest single payload (135168) */
+      u32 header_size;        /* 32 */
+      u32 response_size;      /* 32 */
+      u32 batch_buf_bytes;    /* SDRAM staging capacity */
+      u32 session_id;         /* must equal the response session field */
+  };
+
+All later frames carry that session id. A frame with a stale/missing session
+is answered OFLS4_ERR_SESSION and its payload (lengths untrusted) is not
+consumed — the host must re-HELLO. A frame with a bad header CRC is answered
+OFLS4_ERR_CRC the same way.
 
 openifwd sends Boot ROM command 0x30 as: 1 byte 0x30, u16le length of the
 open_psi_ram image, the image itself, then the XOR-8 checksum byte over the
 image. The Boot ROM acknowledges with 0x01 and hands execution to 0x00080000.
 
-All multi-byte integers on the wire are little-endian.
+2.2. OFLS v4 Frame Format (32 bytes)
 
+Request (EP 0x02 OUT):
 
-2.2. OFLS Frame Format (16 bytes)
-
-Host request (EP 0x02 OUT):
-
-  struct ofls_cmd {
-      uint32_t magic;   /* 0x534C464F ("OFLS") */
-      uint32_t cmd;     /* command ID (0x01 .. 0x0F) */
-      uint32_t addr;    /* OneNAND block index or SDRAM address */
-      uint32_t length;  /* page index, count, or byte length */
+  struct ofls4_req {
+      u32 magic;     /* 0x344C464F ("OFL4") */
+      u16 cmd;       /* OFLS4_CMD_* */
+      u16 flags;     /* OFLS4_FLAG_CONFIRM (0x0001), OFLS4_FLAG_RAW (0x0002) */
+      u32 seq;       /* host sequence; echoed verbatim in the response */
+      u32 session;   /* HELLO-negotiated session id (0 only in HELLO) */
+      u32 addr;      /* block / byte offset / memory address (per command) */
+      u32 arg0;      /* page / start_page / job id / job type (per command) */
+      u32 arg1;      /* count / byte length (per command) */
+      u32 hdr_crc;   /* CRC32 (IEEE) over the first 28 bytes */
   };
 
-Device response (EP 0x83 IN):
+Response (EP 0x83 IN):
 
-  struct ofls_resp {
-      uint32_t magic;       /* 0x50534552 ("RESP") */
-      uint32_t status;      /* 0 = OK, non-zero = error */
-      uint32_t bytes_done;  /* byte/block count, protocol version, or entry */
-      uint32_t crc32;       /* IEEE 802.3 CRC32 (or "PONG") */
+  struct ofls4_resp {
+      u32 magic;        /* 0x34505352 ("RSP4") */
+      u16 status;       /* OFLS4_OK=0 or an OFLS4_ERR_* code (see 2.4) */
+      u16 flags;        /* RESP_DONE=1, RESP_MORE=2, RESP_CACHED=4 */
+      u32 seq;          /* echo of the request seq */
+      u32 session;      /* echo of the (possibly newly assigned) session */
+      u32 bytes_done;   /* payload bytes / units completed by this request */
+      u32 progress;     /* next block / global page / byte offset / job cursor */
+      u32 payload_crc;  /* CRC32 of the following payload (job id for JOB_*) */
+      u32 hdr_crc;      /* CRC32 over the first 28 bytes */
   };
 
-Status codes:
-  0           OK
-  1           Invalid argument / address / range (also: FLASH_ID mfr != 0x00EC)
-  2           OneNAND block erase failure
-              (diagnostics: bytes_done = CTRL_STATUS<<16 | WP_STATUS,
-               crc32 = INT_STATUS)
-  3           USB bulk receive failure
-  4           OneNAND page program failure
-  5           Correctable or uncorrectable ECC warning on read
-  6           OneNAND page read failure
-  7           OneNAND controller initialization failure
-  8           USB payload CRC32 mismatch (batched write, checked before flashing)
-  0xEE01      Protected NVRAM/metadata block (978..1023) rejected
-  0xFFFFFFFF  Unknown command
+Sequence/idempotency: the host increments seq per logical operation and may
+retry a timed-out operation reusing the same seq + identical parameters +
+payload. Destructive commands (erase slices, page/batch/sparse writes,
+NAND_WRITE_AT, RAM_WRITE, MEM_WRITE, JOB_START/JOB_CONTINUE) are cached in an
+8-entry agent table keyed by session+seq+cmd+addr+arg0+arg1+payload_crc; an
+exact retry is answered with RESP_CACHED and not re-executed, while reusing a
+seq with different parameters yields OFLS4_ERR_SEQ_CONFLICT. Read commands
+are naturally idempotent and may simply be re-issued.
 
+2.3. Payload Rules
 
-2.3. OFLS Command Set
+- Reads: response first, payload immediately after. Length is bytes_done
+  (batch reads add the 64-byte per-page status trailer; payload_crc covers
+  payload + trailer). On an error status with bytes_done == 0 no payload
+  follows. NAND_READ_AT/MEM_READ/OTP_READ always deliver the full requested
+  length (unreadable segments read as 0xFF with status OFLS4_ERR_IO).
+- Writes: payload immediately after the request header. Commands with a
+  trailing CRC32 expect it as the last 4 payload bytes (little-endian); the
+  agent drains the full announced payload before validating range/protection/
+  CRC, so a rejected write never desynchronises Bulk OUT.
+- BLOCK_ERASE (0x03) and JOB_CONTINUE restricted to erase jobs are followed
+  by an 8-byte diagnostic payload {ctrl_status<<16 | wp_status, int_status}.
+- JOB_START/JOB_STATUS/JOB_CANCEL (status=OK) are followed by a 32-byte job
+  info payload {job_id, state, done, total, cur_block, cur_page,
+  mismatch_count, err_status}; JOB_CONTINUE for verify jobs and
+  VERIFY_PAGES are followed by 24 bytes {mismatch_bitmap u64, ecc_bitmap u64,
+  io_bitmap u64} (bit i = slice-relative page i).
+- TEST_ECC is followed by the 64-byte spare dump only on success.
 
-  Code  Name                 Description
-  0x01  CMD_PING             Link check. Replies with bytes_done=2, crc32="PONG"
-  0x02  CMD_FLASH_ID         Read OneNAND IDs: bytes_done = (mfr << 16) | dev;
-                              status 0 only for Samsung (mfr == 0x00EC)
-  0x03  CMD_BLOCK_ERASE      Erase length blocks starting at addr
-  0x04  CMD_PAGE_WRITE       Receive 2048 B (OUT), program block=addr, page=length
-  0x05  CMD_PAGE_READ        Read 2048 B, reply with resp + 2048 B (IN)
-  0x06  CMD_RESET            Soft-disconnect USB (DWC2_DCTL |= 2) and halt
-  0x07  CMD_TEST_ECC         Verify HW ECC generation on test block=addr;
-                              reply with resp + 64 B spare-area dump
-  0x08  CMD_PAGE_READ_RAW    Read 2048+64 B (main+spare), reply resp + 2112 B
-  0x09  CMD_PAGE_WRITE_RAW   Receive 2112 B, program main+spare
-  0x0A  CMD_PAGES_WRITE      Batched write (up to 64 pages):
-                              length = (start_page << 16) | count.
-                              Host sends (count * 2048 + 4) B (trailing CRC32);
-                              device replies bytes_done = count*2048 and echoes
-                              the CRC32 after programming.
-  0x0B  CMD_PAGES_WRITE_RAW  Same as 0x0A for 2112 B/page
-  0x0C  CMD_PAGES_READ       Batched read (up to 64 pages):
-                              device sends resp, then (count * 2048 + 64) B
-                              (page data + 64-byte per-page status array);
-                              resp.crc32 covers payload + status array.
-  0x0D  CMD_PAGES_READ_RAW   Same as 0x0C for 2112 B/page
-  0x0E  CMD_RAM_WRITE        Upload payload to SDRAM:
-                              addr in [0x60000000..0x63FFFFFF], 4-byte aligned;
-                              length in [1..16 MiB]. Host sends length bytes.
-                              Device replies bytes_done = length and crc32 of
-                              the received buffer.
-  0x0F  CMD_RAM_EXEC         Jump to loaded code:
-                              addr = entry_addr (SDRAM 0x60000000..0x63FFFFFF
-                              or SYSRAM 0x00080000..0x000BFFFF).
-                              Device replies status=0/bytes_done=entry, soft-
-                              disconnects USB, flushes write buffer / invalidates
-                              I-cache, and branches to entry_addr in SVC mode.
+2.4. OFLS v4 Command Set
 
-The agent stages batched transfers in an SDRAM scratch buffer at 0x60100000.
+Capability bits (HELLO features): HDR_CRC32=0x001, SEQ=0x002, IDEMPOTENT=0x004,
+BATCH=0x008, STREAM_AT=0x010, VERIFY=0x020, SPARSE=0x040, JOBS=0x080,
+STATS=0x100, MEM=0x200, OTP=0x400, ASYNC_STREAM=0x800.
 
+Status codes: OK=0, ERR_ARG=1, ERR_ERASE=2, ERR_USB=3, ERR_WRITE=4, ERR_ECC=5
+(data valid, ECC warning), ERR_IO=6, ERR_NAND_INIT=7, ERR_CRC=8,
+ERR_UNSUPPORTED=9, ERR_SESSION=10, ERR_SEQ_CONFLICT=11, ERR_NOT_FOUND=12,
+ERR_BUSY=13, ERR_NVRAM=0xEE01.
 
-2.4. RDMP Protocol (Memory, Boot ROM, OTP, and NAND Dump)
+  Code  Name                     Description (addr / arg0 / arg1)
+  0x01  HELLO                    Negotiate session (see 2.1).
+  0x02  FLASH_ID                 bytes_done=(mfr<<16)|dev; status 0 only for
+                                 Samsung (0x00EC), else ERR_NAND_INIT.
+  0x03  BLOCK_ERASE              One erase slice: addr=start block,
+                                 arg1=count (device executes <= 16 blocks
+                                 per request, RESP_MORE while more remain,
+                                 progress=next block) + 8 B diag payload.
+                                 Range 978..1023 rejected (block 995 count=1
+                                 is the only exception).
+  0x04  PAGE_WRITE               addr=block, arg0=page. In: 2048 B + CRC32.
+  0x05  PAGE_READ                addr=block, arg0=page. Out: 2048 B.
+  0x06  RESET                    Soft-disconnect USB and halt (no reboot).
+  0x07  TEST_ECC                 addr=test block (3..977). Requires
+                                 FLAG_CONFIRM. Destructive HW ECC self-test;
+                                 out: 64 B spare dump on success.
+  0x08  PAGE_READ_RAW            addr=block, arg0=page. Out: 2112 B.
+  0x09  PAGE_WRITE_RAW           addr=block, arg0=page. In: 2112 B + CRC32.
+  0x0A  PAGES_WRITE              addr=block, arg0=start_page, arg1=count<=64.
+                                 In: count*2048 B + CRC32 trailer.
+  0x0B  PAGES_WRITE_RAW          Same, 2112 B/page.
+  0x0C  PAGES_READ               addr=block, arg0=start_page, arg1=count<=64.
+                                 Out: count*2048 B + 64 B status trailer.
+  0x0D  PAGES_READ_RAW           Same, 2112 B/page.
+  0x0E  RAM_WRITE                addr=SDRAM target (4-B aligned, inside
+                                 0x60000000..0x63FFFFFF), arg1=length<=131072.
+                                 In: length B + CRC32 (verified before copy).
+                                 Larger uploads are chunked by the host.
+  0x0F  RAM_EXEC                 addr=entry (SDRAM or SYSRAM range). Replies
+                                 OK, soft-disconnects USB, jumps to entry.
+  0x10  NAND_READ_AT             addr=byte offset (main area for the default,
+                                 2112-B logical area with FLAG_RAW),
+                                 arg1=length<=max_payload. Out: length B
+                                 (unreadable segments = 0xFF, status ERR_IO).
+  0x11  NAND_WRITE_AT            addr=byte offset (page aligned), arg1=length
+                                 (page multiple, <= max_payload), FLAG_RAW
+                                 optional. In: per page (stride B data +
+                                 CRC32(page)), streamed ping-pong: the next
+                                 page DMA runs while the current page is
+                                 programmed. bytes_done = bytes consumed.
+  0x12  MEM_READ                 addr=memory/MMIO addr, arg1=length<=65536.
+                                 Abort-tolerant word reads (faults read as
+                                 0xFFFFFFFF, status ERR_IO). Replaces RDMP
+                                 READ/MORB (Boot ROM = MEM_READ at 0x00400000).
+  0x13  MEM_WRITE                addr in SDRAM 0x60000000..0x63FFFFFF or
+                                 SYSRAM 0x00080000..0x000BFFFF only,
+                                 arg1=length<=131072. In: length B + CRC32
+                                 (verified before the copy reaches target).
+  0x14  VERIFY_PAGES             addr=block, arg0=start_page, arg1=count<=64,
+                                 FLAG_RAW optional. In: count*u32 expected
+                                 page CRC32s + CRC32(list). Out (after resp):
+                                 24 B mismatch/ecc/io bitmaps;
+                                 bytes_done = mismatch count.
+  0x15  PAGES_WRITE_SPARSE       addr=block, arg0=start_page, arg1=count<=64,
+                                 FLAG_RAW optional. In: u64 present-page
+                                 bitmap, data for present pages only, CRC32
+                                 over bitmap+data. Absent pages are not
+                                 programmed (host erases the target first).
+  0x16  GET_STATS                Out: 32 B counters {cmd_count, erase_blocks,
+                                 pages_read, pages_written, ecc_warnings,
+                                 io_errors, jobs_done, session_id}.
+  0x17  OTP_READ                 addr=first OTP page, arg1=count (1..16).
+                                 Out: count*2048 B (read-only; ends with the
+                                 NAND core reset the OTP sequence requires).
+  0x18  JOB_START                arg0=type|(start_page<<16) (type 1=erase,
+                                 2=verify), addr=start block, arg1=total
+                                 units. Creates the single active job and
+                                 returns its id in payload_crc (+ info).
+  0x19  JOB_STATUS               arg0=job_id. -> info payload, no execution.
+  0x1A  JOB_CONTINUE             arg0=job_id. Executes the next slice
+                                 (erase <=16 blocks; verify <=64 pages with
+                                 the expected-CRC list as payload). Erase
+                                 slices return the 8 B diag payload, verify
+                                 slices the 24 B bitmap payload.
+  0x1B  JOB_CANCEL               arg0=job_id. Marks a running job cancelled.
 
-Any 16-byte request whose first word is not "OFLS" is dispatched to RDMP:
-
-  struct rdmp_cmd {
-      uint32_t magic;     /* command tag */
-      uint32_t addr;      /* source address, block, or OTP page */
-      uint32_t length;    /* byte count (<= 2048) or NAND page index */
-      uint32_t checksum;  /* magic ^ addr ^ length */
-  };
-
-RDMP commands (magic value / wire bytes):
-  "PING"  (0x474E4950)  Replies with 4 bytes "PONG" (checksum ignored)
-  "READ"  (0x44414552)  Abort-tolerant 32-bit word reads up to 2048 B
-                        (Data Abort faults return 0xFFFFFFFF per word)
-  "NAND"  (0x444E414E)  Read 2048 B page (block=addr, page=length)
-  "MORB"  (0x42524F4D)  Direct byte copy from memory/Boot ROM (<= 2048 B);
-                        little-endian value 0x42524F4D stores "MORB" on the wire
-  "OTPR"  (0x5250544F)  Read OneNAND OTP page (page = addr & 0x3F, 2048 B)
-  "REBT"  (0x54424552)  Soft-disconnect USB (DWC2_DCTL |= 2)
-
-Frames with a bad checksum (other than PING) and unknown magics are ignored
-silently. Responses are raw payload bytes.
+Unknown commands are answered OFLS4_ERR_UNSUPPORTED (never silently dropped).
+The legacy RDMP magic-word protocol is gone: dumps ride on MEM_READ /
+NAND_READ_AT / OTP_READ above.
 
 
 3. BSR Header Format (OneNAND Block 0)
@@ -317,6 +388,10 @@ never a baud rate.
       Read CP15 c0 (Main ID Register) from the target and decode it
       (ARM1176JZF-S / ARMv6KZ, MIDR = 0x410FB767 on GT-S5222).
 
+  stats [-p <port>]
+      OFLS v4 HELLO negotiation info (features, limits, session) plus the
+      agent GET_STATS counters.
+
   flash [-p <port>] [--fls <file.fls>] [--slb ...] [--bsy ...] [--cds ...]
         [--code <bin>] [--csc <bin>] [--dffs ...] [--flash-psi [file]]
         [--no-flash-psi] [--no-auto] [--experimental-dffs]
@@ -327,9 +402,10 @@ never a baud rate.
 
   dump-bootrom | dump-nvram | dump-otp | dump-nand | dump-memory |
   scan-memory | scan-pages
-      Diagnostics/dumps over open_psi_ram: RDMP READ/NAND/MORB/OTPR frames for
-      main-area dumps and OFLS v2 batched 0x0C/0x0D frames for --spare dumps.
+      Diagnostics/dumps over open_psi_ram: OFLS v4 MEM_READ / NAND_READ_AT /
+      OTP_READ frames for main-area dumps and OFLS v4 batched 0x0C/0x0D frames
+      for --spare dumps.
 
   flasher-boot | flasher-ping | flasher-id | flasher-read | flasher-write |
   flasher-erase | flasher-test-ecc | flasher-boot-flag | flasher-reset
-      Direct OneNAND operations via OFLS v2 commands (section 2.3).
+      Direct OneNAND operations via OFLS v4 commands (section 2.4).

@@ -114,6 +114,7 @@ static void print_usage(const char *prog) {
     printf("  scan-pages  -p usb -o <csv> [--start <hex>] [--end <hex>] [--page-size <hex>]\n");
     printf("                                    Map mapped 4K/page MMIO pages into CSV\n");
     printf("  cpuid      -p usb                 Read CP15 MIDR (CPU ID, expect 0x410FB767)\n");
+    printf("  stats      -p usb                 OFLS v4 HELLO negotiation + agent counters (GET_STATS)\n");
     printf("  ram-boot   [-p usb] -i <file> [--addr 0x60000000] [--entry <hex>]\n");
     printf("                                    Load & execute .bin/.oimg/.zst/.tar.zst in SDRAM\n");
     printf("  flash-psi  [-p usb] [-i <file> | --psi <file>]\n");
@@ -122,14 +123,14 @@ static void print_usage(const char *prog) {
     printf("  pack-oimg  -i <in.bin> -o <out.oimg> --addr <hex> [--entry <hex>] [--name <str>]\n");
     printf("                                    Wrap raw binary with 64-byte OIMG header\n");
     printf("  flash    -p usb [options]         Flash Samsung Star 3 (GT-S5222) firmware\n");
-    printf("  flasher-boot -p usb               Upload built-in Open PSI RAM and connect to its OFLS/RDMP server\n");
+    printf("  flasher-boot -p usb               Upload built-in Open PSI RAM and connect to its OFLS v4 server\n");
     printf("  flasher-ping -p usb               Ping the Open PSI agent\n");
     printf("  flasher-id   -p usb               Query OneNAND Manufacturer and Device ID\n");
     printf("  flasher-read -p usb -b <block> --page <page> [-o <file>] [-x] [--lines N] [--all] [--spare]\n");
     printf("                                    Read 2048-byte OneNAND page (hexdump, spare dump, or file)\n");
     printf("  flasher-erase -p usb -b <block> [-c <count>] Erase OneNAND block(s)\n");
     printf("  flasher-write -p usb -b <block> --page <page> -i <file> Write 2048-byte OneNAND page\n");
-    printf("  flasher-test-ecc -p usb [-b <block>] Verify OneNAND hardware ECC generation & dump spare\n");
+    printf("  flasher-test-ecc -p usb -b <block> --yes  DESTRUCTIVE: erase block, verify HW ECC generation\n");
     printf("  flasher-boot-flag -p usb [--get] [--set <val>] Query or update firmware Boot Status Flag (Block 995)\n");
     printf("  flasher-reset -p usb              Stop the Open PSI RAM agent (power-cycle the phone)\n\n");
     printf("Options:\n");
@@ -667,10 +668,54 @@ int main(int argc, char **argv) {
         return res;
     }
 
+    if (strcmp(cmd, "stats") == 0) {
+        const char *port = NULL;
+        flasher_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        static struct option long_options[] = {
+            {"port",      required_argument, 0, 'p'},
+            {"verbose",   no_argument, 0, 'v'},
+            {"help",      no_argument, 0, 'h'}
+        };
+        optind = 2;
+        int opt, opt_idx = 0;
+        while ((opt = getopt_long(argc, argv, "p:vh", long_options, &opt_idx)) != -1) {
+            switch (opt) {
+                case 'p': port = optarg; break;
+                case 'v': cfg.verbose = true; break;
+                case 'h': print_usage(argv[0]); return 0;
+                default: return 1;
+            }
+        }
+        if (!port) {
+            fprintf(stderr, "[-] Error: Port is required (-p usb)\n");
+            return 1;
+        }
+        transport_t *trans = NULL;
+        flasher_session_t *session = init_session(port, &cfg, &trans);
+        if (!session) return 1;
+        ofls4_hello_info_t info;
+        int res = flasher_ofls_hello(session, &info);
+        if (res == 0) {
+            printf("[*] OFLS v%u negotiated: features=0x%08X max_batch=%u max_payload=%u session=0x%08X\n",
+                   info.version, info.features, info.max_batch_pages, info.max_payload, info.session_id);
+            ofls4_stats_t st;
+            res = flasher_ofls_get_stats(session, &st);
+            if (res == 0) {
+                printf("[*] Agent counters: cmds=%u erased=%u pages_read=%u pages_written=%u ecc=%u io=%u jobs_done=%u\n",
+                       st.cmd_count, st.erase_blocks, st.pages_read, st.pages_written,
+                       st.ecc_warnings, st.io_errors, st.jobs_done);
+            }
+        }
+        flasher_destroy(session);
+        transport_destroy(trans);
+        return res == 0 ? 0 : 1;
+    }
+
     if (strcmp(cmd, "cpuid") == 0) {
         /* Read CP15 MIDR on target and print it. open_psi_ram stashes
            CP15 c0 (MIDR) at 0x60070000 before the beacon; we read it back
-           over USB with RDMP READ. Read-only. */
+           over USB with OFLS v4 MEM_READ. Read-only. */
         const char *port = NULL;
         flasher_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
@@ -1284,13 +1329,17 @@ int main(int argc, char **argv) {
 
     if (strcmp(cmd, "flasher-test-ecc") == 0) {
         const char *port = NULL;
-        uint32_t block = 10; /* Default test scratch block: 10 */
+        uint32_t block = 0;
+        bool has_block = false;
+        bool confirmed = false;
         flasher_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
 
         static struct option long_options[] = {
             {"port",      required_argument, 0, 'p'},
             {"block",     required_argument, 0, 'b'},
+            {"yes",       no_argument,       0, 'y'},
+            {"force",     no_argument,       0, 'y'},
             {"verbose",   no_argument,       0, 'v'},
             {"help",      no_argument,       0, 'h'},
             {0, 0, 0, 0}
@@ -1298,14 +1347,41 @@ int main(int argc, char **argv) {
 
         optind = 2;
         int opt, opt_idx = 0;
-        while ((opt = getopt_long(argc, argv, "p:vh", long_options, &opt_idx)) != -1) {
+        while ((opt = getopt_long(argc, argv, "p:b:yvh", long_options, &opt_idx)) != -1) {
             switch (opt) {
                 case 'p': port = optarg; break;
-                case 'b': block = (uint32_t)strtoul(optarg, NULL, 0); break;
+                case 'b': block = (uint32_t)strtoul(optarg, NULL, 0); has_block = true; break;
+                case 'y': confirmed = true; break;
                 case 'v': cfg.verbose = true; break;
                 case 'h': print_usage(argv[0]); return 0;
                 default: return 1;
             }
+        }
+
+        /* DESTRUCTIVE command: it erases the whole target block twice (pattern
+         * write between the erases). There is no dedicated scratch partition on
+         * this device, so the block must be chosen explicitly and confirmed. */
+        if (!has_block) {
+            fprintf(stderr, "[-] Error: flasher-test-ecc is DESTRUCTIVE and erases the target block.\n");
+            fprintf(stderr, "    Pass the block explicitly: -b <block> --yes\n");
+            fprintf(stderr, "    (blocks 10..331 = CODE, 332..339 = CSC, 340..977 = IFS/user data;\n");
+            fprintf(stderr, "     blocks 0..9 and 978..1023 are protected and rejected.)\n");
+            return 1;
+        }
+        if (block < 3 || block >= ONENAND_PROTECTED_BLOCK_START) {
+            fprintf(stderr, "[-] Error: block %u is outside the writable test range 3..%u\n",
+                    block, ONENAND_PROTECTED_BLOCK_START - 1);
+            return 1;
+        }
+        if (!confirmed) {
+            const char *area = (block <= 9) ? "SLB/EBL boot area"
+                             : (block <= (ONENAND_PART_CODE_START + ONENAND_PART_CODE_BLOCKS - 1)) ? "CODE firmware"
+                             : (block <= (ONENAND_PART_CSC_START + ONENAND_PART_CSC_BLOCKS - 1)) ? "CSC firmware"
+                             : "IFS / user data";
+            fprintf(stderr, "[!] WARNING: flasher-test-ecc ERASES block %u (%s) and leaves it ERASED.\n",
+                    block, area);
+            fprintf(stderr, "    This destroys the data in that block. Re-run with --yes to confirm.\n");
+            return 1;
         }
 
         transport_t *trans = NULL;
