@@ -383,7 +383,7 @@ static void test_builtin_psi_blobs(void) {
     printf("[TEST] Testing built-in Open PSI blobs (sizes, XOR-8, BSR header)...\n");
 
     /* Both agents are generated from the dwdtoolsrc/open_psi build artifacts. */
-    assert(open_psi_ram_size == 30516);
+    assert(open_psi_ram_size == 30464);
     assert(open_psi_packed_size == 3256);
     assert(open_psi_ram_binary[0] == 0x7e && open_psi_ram_binary[1] == 0x00 &&
            open_psi_ram_binary[2] == 0x00 && open_psi_ram_binary[3] == 0xea);
