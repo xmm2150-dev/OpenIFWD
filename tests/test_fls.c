@@ -383,7 +383,7 @@ static void test_builtin_psi_blobs(void) {
     printf("[TEST] Testing built-in Open PSI blobs (sizes, XOR-8, BSR header)...\n");
 
     /* Both agents are generated from the dwdtoolsrc/open_psi build artifacts. */
-    assert(open_psi_ram_size == 30464);
+    assert(open_psi_ram_size == 30416);
     assert(open_psi_packed_size == 3256);
     assert(open_psi_ram_binary[0] == 0x7e && open_psi_ram_binary[1] == 0x00 &&
            open_psi_ram_binary[2] == 0x00 && open_psi_ram_binary[3] == 0xea);
@@ -971,6 +971,9 @@ static int mock_write(transport_t *t, const void *buf, size_t count) {
         for (uint32_t i = 0; i < 64U; i++) {
             if (bitmap & (1ULL << i)) present++;
         }
+        /* arg1 packs count (low 16) and present (high 16). */
+        assert((cmd.arg1 >> 16) == present);
+        assert((cmd.arg1 & 0xFFFFU) >= 1U && (cmd.arg1 & 0xFFFFU) <= 64U);
         size_t data_bytes = (size_t)present * stride;
         assert(count == 8U + data_bytes + 4U);
         uint32_t trailer = (uint32_t)p[8 + data_bytes] | ((uint32_t)p[9 + data_bytes] << 8) |
@@ -980,14 +983,14 @@ static int mock_write(transport_t *t, const void *buf, size_t count) {
         memset(st->stored_block, 0xFF, sizeof(st->stored_block));
         st->stored_block_id = cmd.addr;
         size_t off = 8U;
-        for (uint32_t i = 0; i < cmd.arg1; i++) {
+        for (uint32_t i = 0; i < (cmd.arg1 & 0xFFFFU); i++) {
             if ((bitmap & (1ULL << i)) == 0U) continue;
             memcpy(st->stored_block + (size_t)(cmd.arg0 + i) * ONENAND_RAW_PAGE_SIZE,
                    p + off, stride);
             off += stride;
         }
         mock_queue_resp(st, &cmd, OFLS4_OK, OFLS4_RESP_DONE, (uint32_t)data_bytes,
-                        cmd.arg0 + cmd.arg1, trailer);
+                        cmd.arg0 + (cmd.arg1 & 0xFFFFU), trailer);
         return (int)count;
     }
 
@@ -1014,7 +1017,7 @@ static int mock_write(transport_t *t, const void *buf, size_t count) {
                 res[k * 8 + b] = (uint8_t)((vals[k] >> (8 * b)) & 0xFFU);
             }
         }
-        mock_queue_resp(st, &cmd, mis ? OFLS4_ERR_IO : OFLS4_OK, OFLS4_RESP_DONE,
+        mock_queue_resp(st, &cmd, mis ? OFLS4_ERR_MISMATCH : OFLS4_OK, OFLS4_RESP_DONE,
                         mis_count, cmd.arg0 + pg_cnt, mock_crc32(res, sizeof(res)));
         mock_queue_bytes(st, res, sizeof(res));
         return (int)count;
@@ -1216,6 +1219,7 @@ int main(int argc, char **argv) {
     test_psi_flash_block0_geometry();
     test_bootrom_uart_telemetry();
     test_boot_flag_protection_and_geometry();
+    test_ofls_batch_protocol();
 
     const char *sample = (argc >= 2) ? argv[1] : "flashtools/FlashTool_E2_OD/catfish3g.fls";
 
@@ -1241,7 +1245,6 @@ int main(int argc, char **argv) {
     test_cds_csc_layout();
     test_bsy_code_layout();
     test_dffs_idf_application();
-    test_ofls_batch_protocol();
 
     printf("=== All Tests Passed Successfully! ===\n");
     return 0;

@@ -211,6 +211,7 @@ int flasher_ofls_write_pages_sparse(flasher_session_t *s, uint32_t block, uint32
 #define OFLS4_ERR_SEQ_CONFLICT       11U
 #define OFLS4_ERR_NOT_FOUND          12U
 #define OFLS4_ERR_BUSY               13U
+#define OFLS4_ERR_MISMATCH           14U
 #define OFLS4_ERR_NVRAM              0xEE01U
 
 #define OFLS4_CAP_HDR_CRC32          (1U << 0)

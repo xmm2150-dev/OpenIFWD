@@ -694,6 +694,11 @@ int main(int argc, char **argv) {
         transport_t *trans = NULL;
         flasher_session_t *session = init_session(port, &cfg, &trans);
         if (!session) return 1;
+        if (flasher_ensure_open_psi(session) != 0) {
+            flasher_destroy(session);
+            transport_destroy(trans);
+            return 1;
+        }
         ofls4_hello_info_t info;
         int res = flasher_ofls_hello(session, &info);
         if (res == 0) {
@@ -1595,7 +1600,6 @@ int main(int argc, char **argv) {
                     printf("[*] Verifying written pages against input file...\n");
                     rewind(f);
                     uint8_t file_buf[ONENAND_PAGES_PER_BLOCK * ONENAND_RAW_PAGE_SIZE];
-                    uint8_t read_buf[ONENAND_PAGES_PER_BLOCK * ONENAND_RAW_PAGE_SIZE];
                     bool verify_ok = true;
 
                     for (uint32_t p = 0; p < total_pages; ) {
@@ -1608,26 +1612,30 @@ int main(int argc, char **argv) {
                         size_t n = fread(file_buf, 1, (size_t)count * stride, f);
                         (void)n;
 
-                        int vr = raw_write
-                            ? flasher_ofls_read_pages_raw(session, curr_blk, start_pg, count, read_buf, NULL)
-                            : flasher_ofls_read_pages(session, curr_blk, start_pg, count, read_buf, NULL);
-                        if (vr != 0 && vr != 5) {
-                            fprintf(stderr, "\n[-] Read error during verification at Block %u (status %d)\n",
+                        /* Device-side verify: send expected per-page CRC32s,
+                         * agent compares against NAND and returns bitmaps
+                         * (no full readback over USB). */
+                        uint32_t expected_crcs[ONENAND_PAGES_PER_BLOCK];
+                        for (uint32_t i = 0; i < count; i++) {
+                            expected_crcs[i] = flasher_crc32(file_buf + (size_t)i * stride, stride);
+                        }
+                        ofls4_verify_result_t vres;
+                        int vr = flasher_ofls_verify_pages(session, curr_blk, start_pg, count,
+                                                           expected_crcs, raw_write, &vres);
+                        if (vr != 0) {
+                            fprintf(stderr, "\n[-] VERIFY_PAGES error at Block %u (rc %d)\n",
                                     curr_blk, vr);
                             verify_ok = false;
                             res = -1;
                             break;
                         }
-
-                        if (memcmp(file_buf, read_buf, (size_t)count * stride) != 0) {
+                        if (vres.mismatch_count != 0U) {
+                            uint32_t bad_page = start_pg;
                             for (uint32_t i = 0; i < count; i++) {
-                                if (memcmp(file_buf + (size_t)i * stride,
-                                           read_buf + (size_t)i * stride, stride) != 0) {
-                                    fprintf(stderr, "\n[-] VERIFICATION MISMATCH at Block %u, Page %u!\n",
-                                            curr_blk, start_pg + i);
-                                    break;
-                                }
+                                if (vres.mismatch_bitmap & (1ULL << i)) { bad_page = start_pg + i; break; }
                             }
+                            fprintf(stderr, "\n[-] VERIFICATION MISMATCH at Block %u, Page %u (%u page(s))!\n",
+                                    curr_blk, bad_page, vres.mismatch_count);
                             verify_ok = false;
                             res = -2;
                             break;

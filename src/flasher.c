@@ -1191,6 +1191,7 @@ static int ofls4_transact(flasher_session_t *s, uint16_t cmd_id, uint16_t flags,
         if (rc == 0 && resp.status == OFLS4_ERR_SESSION && !rehelloed &&
             cmd_id != OFLS4_CMD_HELLO) {
             rehelloed = 1;
+            (void)transport_flush(s->transport);
             if (flasher_ofls_hello(s, NULL) == 0) {
                 cmd.session = s->ofls_session;
                 cmd.hdr_crc = ofls_crc32(&cmd, OFLS4_HDR_SIZE - 4U);
@@ -1237,6 +1238,7 @@ static int ofls4_transact_out(flasher_session_t *s, uint16_t cmd_id, uint16_t fl
         int rc = ofls4_read_resp(s, seq, cmd.session, timeout_ms, &resp);
         if (rc == 0 && resp.status == OFLS4_ERR_SESSION && !rehelloed) {
             rehelloed = 1;
+            (void)transport_flush(s->transport);
             if (flasher_ofls_hello(s, NULL) == 0) {
                 cmd.session = s->ofls_session;
                 cmd.hdr_crc = ofls_crc32(&cmd, OFLS4_HDR_SIZE - 4U);
@@ -1268,6 +1270,11 @@ static int ofls4_transact_in(flasher_session_t *s, uint16_t cmd_id, uint16_t fla
     uint32_t total = expect_bytes + extra_bytes;
     int last = -2;
     for (int attempt = 0; attempt < 3; attempt++) {
+        if (attempt > 0) {
+            /* Drop any leftover payload bytes from the failed attempt so
+             * the retry's response frame starts aligned. */
+            (void)transport_flush(s->transport);
+        }
         ofls4_resp_t resp;
         int rc = ofls4_transact(s, cmd_id, flags, addr, arg0, arg1, timeout_ms, true, &resp);
         if (resp_out) {
@@ -1277,12 +1284,12 @@ static int ofls4_transact_in(flasher_session_t *s, uint16_t cmd_id, uint16_t fla
             last = rc;
             continue;
         }
-        if (resp.bytes_done != expect_bytes) {
-            return -3;
-        }
         if (resp.status != OFLS4_OK && resp.status != OFLS4_ERR_ECC &&
             !(accept_io && resp.status == OFLS4_ERR_IO)) {
             return -4;
+        }
+        if (resp.bytes_done != expect_bytes) {
+            return -3;
         }
         if (total > 0U) {
             int pr = ofls_read_exact(s->transport, buf, total, timeout_ms);
@@ -1437,7 +1444,7 @@ int flasher_ofls_erase(flasher_session_t *s, uint32_t block, uint32_t count) {
         }
 
         int lost_job = 0;
-        uint32_t seg_done_prev = 0U;
+        uint32_t seg_base = done_total;
         while (!(resp.flags & OFLS4_RESP_DONE)) {
             r = ofls4_transact(s, OFLS4_CMD_JOB_CONTINUE, 0U, 0U, job_id, 0U,
                                20000, true, &resp);
@@ -1446,17 +1453,18 @@ int flasher_ofls_erase(flasher_session_t *s, uint32_t block, uint32_t count) {
                 return -1;
             }
             uint32_t diag[2] = {0U, 0U};
-            if (resp.status == OFLS4_OK || resp.status == OFLS4_ERR_ERASE ||
-                resp.status == OFLS4_ERR_NVRAM || resp.status == OFLS4_ERR_SEQ_CONFLICT) {
+            /* Agent sends the 8-byte diag after every JOB_CONTINUE(erase)
+             * response except NOT_FOUND (no job). */
+            if (resp.status != OFLS4_ERR_NOT_FOUND) {
                 if (ofls_read_exact(s->transport, diag, sizeof(diag), 5000) != (int)sizeof(diag)) {
                     fprintf(stderr, "[-] Failed reading erase diagnostic payload\n");
                     return -1;
                 }
             }
-            /* resp.bytes_done is this job segment's done count; the job
-             * was started at block+done_total, so translate to absolute. */
-            done_total += resp.bytes_done - seg_done_prev;
-            seg_done_prev = resp.bytes_done;
+            /* resp.bytes_done is this job segment's done count (0 on
+             * NOT_FOUND); translate through the segment base so a lost
+             * job cannot underflow done_total. */
+            done_total = seg_base + resp.bytes_done;
             if (resp.status == OFLS4_ERR_NOT_FOUND) {
                 /* Session was renegotiated and the job is gone: the slice
                  * did not execute, restart for the remaining range. */
@@ -1759,7 +1767,8 @@ static int ofls_write_pages_impl(flasher_session_t *s, uint32_t block, uint32_t 
 
         ofls4_resp_t resp;
         int r = ofls4_transact_out(s, OFLS4_CMD_PAGES_WRITE_SPARSE,
-                                   raw ? OFLS4_FLAG_RAW : 0U, block, start_page, page_count,
+                                   raw ? OFLS4_FLAG_RAW : 0U, block, start_page,
+                                   page_count | (present << 16),
                                    tx, tx_len, 15000, &resp);
         free(tx);
         if (r != 0) {
@@ -2051,7 +2060,8 @@ int flasher_ofls_verify_pages(flasher_session_t *s, uint32_t block, uint32_t sta
         fprintf(stderr, "[-] OFLS VERIFY_PAGES transport failed (err %d)\n", r);
         return -1;
     }
-    if (resp.status != OFLS4_OK && resp.status != OFLS4_ERR_ECC && resp.status != OFLS4_ERR_IO) {
+    if (resp.status != OFLS4_OK && resp.status != OFLS4_ERR_ECC && resp.status != OFLS4_ERR_IO &&
+        resp.status != OFLS4_ERR_MISMATCH) {
         fprintf(stderr, "[-] OFLS VERIFY_PAGES rejected (status 0x%08X)\n", resp.status);
         return -1;
     }
@@ -2110,8 +2120,17 @@ int flasher_ofls_test_ecc(flasher_session_t *s, uint32_t test_block, uint8_t *ou
 
     uint8_t spare_buf[64];
     ofls4_resp_t resp;
-    int rc = ofls4_transact_in(s, OFLS4_CMD_TEST_ECC, OFLS4_FLAG_CONFIRM, test_block, 0U, 0U,
-                               spare_buf, sizeof(spare_buf), 0U, false, 15000, &resp);
+    /* Single attempt: TEST_ECC is destructive and not idempotency-cached,
+     * so the auto-retrying transact_in must not re-run it on a payload
+     * hiccup. */
+    int rc = ofls4_transact(s, OFLS4_CMD_TEST_ECC, OFLS4_FLAG_CONFIRM, test_block, 0U, 0U,
+                            15000, false, &resp);
+    if (rc == 0 && resp.status == OFLS4_OK) {
+        if (ofls_read_exact(s->transport, spare_buf, sizeof(spare_buf), 5000) != (int)sizeof(spare_buf) ||
+            ofls_crc32(spare_buf, sizeof(spare_buf)) != resp.payload_crc) {
+            rc = -5;
+        }
+    }
     if (rc != 0 || resp.status != OFLS4_OK) {
         fprintf(stderr, "[-] HARDWARE ECC VERIFICATION FAILED (rc=%d, status=%d)!\n", rc, resp.status);
         return -4;

@@ -40,8 +40,8 @@ Two boot paths are supported out of masked Boot ROM:
 Memory boundaries:
   SYSRAM       0x00080000 .. 0x000BFFFF  (open_psi code, stacks, DMA buffers)
   SDRAM        0x60000000 .. 0x63FFFFFF  (64 MiB, OS load target & scratch;
-                                          batch staging at 0x60100000, ping-pong
-                                          partner at 0x60121000; CP15 MIDR stash
+                                          batch staging at 0x63F00000, second buffer at
+                                          0x63F22000 (top of SDRAM, outside load ranges); CP15 MIDR stash
                                           at 0x60070000)
   OneNAND      blocks 0 .. 977           (writable area, ~122 MiB)
   OneNAND      blocks 978 .. 1023        (PROTECTED: NVRAM, IMEI, BBM/XSR)
@@ -164,7 +164,8 @@ STATS=0x100, MEM=0x200, OTP=0x400, ASYNC_STREAM=0x800.
 Status codes: OK=0, ERR_ARG=1, ERR_ERASE=2, ERR_USB=3, ERR_WRITE=4, ERR_ECC=5
 (data valid, ECC warning), ERR_IO=6, ERR_NAND_INIT=7, ERR_CRC=8,
 ERR_UNSUPPORTED=9, ERR_SESSION=10, ERR_SEQ_CONFLICT=11, ERR_NOT_FOUND=12,
-ERR_BUSY=13, ERR_NVRAM=0xEE01.
+ERR_BUSY=13, ERR_MISMATCH=14 (VERIFY data mismatch without IO error),
+ERR_NVRAM=0xEE01.
 
   Code  Name                     Description (addr / arg0 / arg1)
   0x01  HELLO                    Negotiate session (see 2.1).
@@ -203,9 +204,11 @@ ERR_BUSY=13, ERR_NVRAM=0xEE01.
   0x11  NAND_WRITE_AT            addr=byte offset (page aligned), arg1=length
                                  (page multiple, <= max_payload), FLAG_RAW
                                  optional. In: per page (stride B data +
-                                 CRC32(page)), streamed ping-pong: the next
-                                 page DMA runs while the current page is
-                                 programmed. bytes_done = bytes consumed.
+                                 CRC32(page)) as one chunk (the agent
+                                 receives the whole chunk before validating
+                                 and programming: payload splits at segment
+                                 boundaries are not MPS-aligned).
+                                 bytes_done = bytes consumed.
   0x12  MEM_READ                 addr=memory/MMIO addr, arg1=length<=65536.
                                  Abort-tolerant word reads (faults read as
                                  0xFFFFFFFF, status ERR_IO). Replaces RDMP
@@ -219,11 +222,15 @@ ERR_BUSY=13, ERR_NVRAM=0xEE01.
                                  page CRC32s + CRC32(list). Out (after resp):
                                  24 B mismatch/ecc/io bitmaps;
                                  bytes_done = mismatch count.
-  0x15  PAGES_WRITE_SPARSE       addr=block, arg0=start_page, arg1=count<=64,
-                                 FLAG_RAW optional. In: u64 present-page
-                                 bitmap, data for present pages only, CRC32
-                                 over bitmap+data. Absent pages are not
-                                 programmed (host erases the target first).
+  0x15  PAGES_WRITE_SPARSE       addr=block, arg0=start_page,
+                                 arg1=count|(present<<16), FLAG_RAW optional.
+                                 In: u64 present-page bitmap, data for
+                                 present pages only, CRC32 over bitmap+data
+                                 (one MPS-aligned-length stream; the header
+                                 carries the present count so the agent can
+                                 size its single receive exactly). Absent
+                                 pages are not programmed (host erases the
+                                 target first).
   0x16  GET_STATS                Out: 32 B counters {cmd_count, erase_blocks,
                                  pages_read, pages_written, ecc_warnings,
                                  io_errors, jobs_done, session_id}.

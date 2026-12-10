@@ -189,11 +189,18 @@ static int usb_read(transport_t *t, void *buf, size_t count, int timeout_ms) {
         return (int)copied;
     }
 
-    /* 2. Buffer is empty, perform a bulk transfer into rx_buf */
+    /* 2. Buffer is empty, perform a bulk transfer into rx_buf.
+     * Request at most `count` bytes (capped by rx_buf), not the full
+     * buffer: when the caller wants an MPS-multiple payload, asking for
+     * the whole buffer would never complete (the v4 agent sends no ZLP,
+     * and a full-size request with no short packet only ends by timeout,
+     * losing the received bytes). An exact-size request completes as
+     * soon as the requested bytes arrive. */
     int transferred = 0;
-    int r = libusb_bulk_transfer(priv->dev_handle, priv->ep_in, priv->rx_buf, sizeof(priv->rx_buf), &transferred, timeout_ms);
+    size_t want = count < sizeof(priv->rx_buf) ? count : sizeof(priv->rx_buf);
+    int r = libusb_bulk_transfer(priv->dev_handle, priv->ep_in, priv->rx_buf, (int)want, &transferred, timeout_ms);
 
-    if (r == 0 && transferred > 0) {
+    if ((r == 0 || r == LIBUSB_ERROR_TIMEOUT) && transferred > 0) {
         if (priv->verbose) {
             usb_hex_dump("[VERBOSE USB IN]", priv->ep_in, priv->rx_buf, (size_t)transferred);
         }
