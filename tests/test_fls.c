@@ -382,9 +382,11 @@ static uint32_t le32_at(const uint8_t *p) {
 static void test_builtin_psi_blobs(void) {
     printf("[TEST] Testing built-in Open PSI blobs (sizes, XOR-8, BSR header)...\n");
 
-    /* Both agents are generated from the dwdtoolsrc/open_psi build artifacts. */
-    assert(open_psi_ram_size == 30484);
-    assert(open_psi_packed_size == 3256);
+    /* Both agents are generated from the dwdtoolsrc/open_psi build artifacts.
+     * Exact sizes are intentionally not asserted (they change with the PSI
+     * build); only sanity ranges that must hold for any valid image. */
+    assert(open_psi_ram_size > 0 && open_psi_ram_size < 200000); /* fits SYSRAM */
+    assert(open_psi_packed_size > 512 && open_psi_packed_size <= ONENAND_BLOCK_SIZE);
     assert(open_psi_ram_binary[0] == 0x7e && open_psi_ram_binary[1] == 0x00 &&
            open_psi_ram_binary[2] == 0x00 && open_psi_ram_binary[3] == 0xea);
 
