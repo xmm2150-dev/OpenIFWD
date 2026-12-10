@@ -61,7 +61,7 @@ payloads follow the frame on the same endpoints per the rules in 2.3.
 
 2.1. Bootstrap: Boot ROM upload, beacon, HELLO session
 
-Once loaded to 0x00080000 via Boot ROM command 0x30 (image size 30516 bytes),
+Once loaded to 0x00080000 via Boot ROM command 0x30 (image size 30416 bytes),
 open_psi_ram initializes clocks, SDRAM, EBU and DWC2, then transmits the
 16-byte readiness beacon on Bulk IN:
 
