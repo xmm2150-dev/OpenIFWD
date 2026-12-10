@@ -10,7 +10,7 @@ Device communication is **USB-only**: `libusb-1.0`, `-p usb`, Bulk OUT `EP 0x02`
 
 ## Architecture & Boot Flow
 
-`openIFWD` implements **one stage**: it uploads the built-in open-source `open_psi_ram.bin` (`30 484 B`) and talks to it directly. No vendor PSI and no separate SDRAM Stage-2 agent are used.
+`openIFWD` implements **one stage**: it uploads the built-in open-source `open_psi_ram.bin` and talks to it directly. No vendor PSI and no separate SDRAM Stage-2 agent are used.
 
 1. **Boot ROM handshake (USB):** `openifwd` opens the phone's USB device, synchronizes with the Boot ROM (`ATAT` bulk probes until the 12-byte `0xF0 0x0A … 0xFF` identification frame arrives), then sends Boot ROM command `0x30` + `u16le` length + `open_psi_ram_binary` + XOR-8; the Boot ROM acknowledges (`0x01`) and jumps into SYSRAM `0x00080000`.
 2. **Readiness beacon (one-stage open_psi):** `open_psi_ram` initializes clocks/SDRAM/EBU/DWC2 and emits a 16-byte `RESP`/`PONG` beacon on `EP 0x83` (`magic='RESP'`, `status=0`, `version = 4`, `crc32='PONG'`). The host then speaks to it directly.
