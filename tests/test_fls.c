@@ -383,7 +383,7 @@ static void test_builtin_psi_blobs(void) {
     printf("[TEST] Testing built-in Open PSI blobs (sizes, XOR-8, BSR header)...\n");
 
     /* Both agents are generated from the dwdtoolsrc/open_psi build artifacts. */
-    assert(open_psi_ram_size == 30416);
+    assert(open_psi_ram_size == 30484);
     assert(open_psi_packed_size == 3256);
     assert(open_psi_ram_binary[0] == 0x7e && open_psi_ram_binary[1] == 0x00 &&
            open_psi_ram_binary[2] == 0x00 && open_psi_ram_binary[3] == 0xea);
@@ -779,7 +779,7 @@ static int mock_write(transport_t *t, const void *buf, size_t count) {
             info.features = OFLS4_CAP_HDR_CRC32 | OFLS4_CAP_SEQ | OFLS4_CAP_IDEMPOTENT |
                             OFLS4_CAP_BATCH | OFLS4_CAP_STREAM_AT | OFLS4_CAP_VERIFY |
                             OFLS4_CAP_SPARSE | OFLS4_CAP_JOBS | OFLS4_CAP_STATS |
-                            OFLS4_CAP_MEM | OFLS4_CAP_OTP | OFLS4_CAP_ASYNC_STREAM;
+                            OFLS4_CAP_MEM | OFLS4_CAP_OTP;
             info.max_batch_pages = 64U;
             info.max_payload = 135168U;
             info.header_size = OFLS4_HDR_SIZE;

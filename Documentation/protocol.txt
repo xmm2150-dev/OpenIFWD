@@ -61,7 +61,7 @@ payloads follow the frame on the same endpoints per the rules in 2.3.
 
 2.1. Bootstrap: Boot ROM upload, beacon, HELLO session
 
-Once loaded to 0x00080000 via Boot ROM command 0x30 (image size 30416 bytes),
+Once loaded to 0x00080000 via Boot ROM command 0x30 (image size 30484 bytes),
 open_psi_ram initializes clocks, SDRAM, EBU and DWC2, then transmits the
 16-byte readiness beacon on Bulk IN:
 
@@ -159,7 +159,7 @@ are naturally idempotent and may simply be re-issued.
 
 Capability bits (HELLO features): HDR_CRC32=0x001, SEQ=0x002, IDEMPOTENT=0x004,
 BATCH=0x008, STREAM_AT=0x010, VERIFY=0x020, SPARSE=0x040, JOBS=0x080,
-STATS=0x100, MEM=0x200, OTP=0x400, ASYNC_STREAM=0x800.
+STATS=0x100, MEM=0x200, OTP=0x400 (0x800 reserved).
 
 Status codes: OK=0, ERR_ARG=1, ERR_ERASE=2, ERR_USB=3, ERR_WRITE=4, ERR_ECC=5
 (data valid, ECC warning), ERR_IO=6, ERR_NAND_INIT=7, ERR_CRC=8,
@@ -226,7 +226,7 @@ ERR_NVRAM=0xEE01.
                                  arg1=count|(present<<16), FLAG_RAW optional.
                                  In: u64 present-page bitmap, data for
                                  present pages only, CRC32 over bitmap+data
-                                 (one MPS-aligned-length stream; the header
+                                 (one single-transfer stream; the header
                                  carries the present count so the agent can
                                  size its single receive exactly). Absent
                                  pages are not programmed (host erases the

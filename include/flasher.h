@@ -225,7 +225,7 @@ int flasher_ofls_write_pages_sparse(flasher_session_t *s, uint32_t block, uint32
 #define OFLS4_CAP_STATS              (1U << 8)
 #define OFLS4_CAP_MEM                (1U << 9)
 #define OFLS4_CAP_OTP                (1U << 10)
-#define OFLS4_CAP_ASYNC_STREAM       (1U << 11)
+#define OFLS4_CAP_ASYNC_STREAM       (1U << 11) /* reserved, never advertised */
 
 #define OFLS4_CMD_HELLO              0x01U
 #define OFLS4_CMD_FLASH_ID           0x02U
