@@ -10,6 +10,10 @@
 #include <errno.h>
 #include <unistd.h>
 
+/* Real-agent host test (tests/test_ofls4_agent.c): links the device-side
+ * ofls4.c with stubs instead of the mock re-implementation below. */
+void test_ofls4_agent(void);
+
 /* Test data is not vendored: point OPENIFWD_TEST_ROOT at the repository root
  * (default: "..", i.e. running via `make -C openIFWD test`). */
 static const char *test_root(void) {
@@ -1222,6 +1226,7 @@ int main(int argc, char **argv) {
     test_bootrom_uart_telemetry();
     test_boot_flag_protection_and_geometry();
     test_ofls_batch_protocol();
+    test_ofls4_agent();
 
     const char *sample = (argc >= 2) ? argv[1] : "flashtools/FlashTool_E2_OD/catfish3g.fls";
 

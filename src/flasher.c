@@ -258,7 +258,7 @@ static int flasher_probe_agent(flasher_session_t *s) {
  *
  * open_psi_ram.bin is uploaded to SYSRAM 0x00080000 through the Boot ROM
  * command 0x30 (USB bulk) and immediately runs as a single-stage agent that
- * speaks OFLS v2 (erase / program / read) and the RDMP dump commands, so no
+ * speaks OFLS v4 (flashing, dumps and jobs in one protocol), so no
  * separate SDRAM Stage-2 agent is loaded any more.
  *
  * open_psi_packed.bin (Block 0 BSR image) is used for autonomous OneNAND boot
